@@ -527,10 +527,10 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         if data: self.wfile.write(data)
 
-    def do_GET(self): self.handle()
-    def do_POST(self): self.handle()
+    def do_GET(self): self.process_request()
+    def do_POST(self): self.process_request()
 
-    def handle(self):
+    def process_request(self):
         try:
             parsed = urlsplit(self.path)
             length = int(self.headers.get("Content-Length", "0"))
