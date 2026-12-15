@@ -1,359 +1,559 @@
-"""Exposure stage 1 HTTP service."""
+"""A self-contained HTTP implementation of the Exposure stage-1 contract."""
+import hashlib
+import hmac
 import json
 import os
 import re
+import secrets
 import sqlite3
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
-DB = os.environ.get("EXPOSURE_DB", "/data/exposure.sqlite3")
-VERSION = re.compile(r"(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\Z")
-NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,63}\Z")
-IDENT = re.compile(r"[A-Za-z0-9_.:-]{1,64}\Z")
-LOCK = threading.RLock()
-EMPTY = {"teams": {}, "deployments": {}, "tokens": {}, "retired": [], "feed": None,
-         "scanner": None, "ops": None, "releases": {}, "advisories": {}, "scans": {},
-         "changes": {}, "exposures": {}, "active": {}, "plans": {}, "day": 0}
+DB_PATH = os.environ.get("EXPOSURE_DB", "/data/exposure.sqlite3")
+PORT = int(os.environ.get("PORT", "8080"))
+VERSION_RE = re.compile(r"(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\Z")
+PACKAGE_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,63}\Z")
+ID_RE = re.compile(r"[A-Za-z0-9_.:-]{1,64}\Z")
+GUARD = threading.RLock()
 
 
-def db():
-    os.makedirs(os.path.dirname(DB) or ".", exist_ok=True)
-    conn = sqlite3.connect(DB, timeout=30)
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("CREATE TABLE IF NOT EXISTS state (id INTEGER PRIMARY KEY CHECK(id=1), body TEXT NOT NULL)")
-    conn.execute("CREATE TABLE IF NOT EXISTS retries (caller TEXT, key TEXT, path TEXT, body TEXT, status INTEGER, response TEXT, PRIMARY KEY(caller,key))")
-    conn.execute("INSERT OR IGNORE INTO state VALUES (1, ?)", (json.dumps(EMPTY),))
-    return conn
+def fresh_state():
+    return {"teams": {}, "deployments": {}, "tokens": {}, "retired": [],
+            "feed": None, "scanner": None, "ops": None, "releases": {},
+            "advisories": {}, "scans": {}, "changes": {}, "exposures": {},
+            "active": {}, "plans": {}, "day": 0}
 
 
-def state():
-    with db() as c:
-        return json.loads(c.execute("SELECT body FROM state WHERE id=1").fetchone()[0])
+def connect():
+    os.makedirs(os.path.dirname(DB_PATH) or ".", exist_ok=True)
+    c = sqlite3.connect(DB_PATH, timeout=30, isolation_level=None)
+    c.execute("PRAGMA journal_mode=WAL")
+    c.execute("PRAGMA synchronous=FULL")
+    c.execute("CREATE TABLE IF NOT EXISTS main_state (singleton INTEGER PRIMARY KEY CHECK(singleton=1), value TEXT NOT NULL)")
+    c.execute("CREATE TABLE IF NOT EXISTS idempotency (caller TEXT NOT NULL, key TEXT NOT NULL, path TEXT NOT NULL, request TEXT NOT NULL, status INTEGER NOT NULL, response TEXT, PRIMARY KEY(caller,key))")
+    c.execute("CREATE TABLE IF NOT EXISTS instance_key (singleton INTEGER PRIMARY KEY CHECK(singleton=1), value TEXT NOT NULL)")
+    c.execute("INSERT OR IGNORE INTO main_state VALUES (1,?)", (compact(fresh_state()),))
+    c.execute("INSERT OR IGNORE INTO instance_key VALUES (1,?)", (secrets.token_hex(32),))
+    return c
 
 
-def save(s):
-    with db() as c:
-        c.execute("UPDATE state SET body=? WHERE id=1", (json.dumps(s, separators=(",", ":")),))
+def compact(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
 
 
-def vtuple(v):
-    if not isinstance(v, str) or not VERSION.fullmatch(v):
-        raise ValueError("invalid version")
-    return tuple(map(int, v.split(".")))
+def version_tuple(value):
+    if not isinstance(value, str) or not VERSION_RE.fullmatch(value):
+        raise ValueError("version")
+    return tuple(int(part) for part in value.split("."))
 
 
-def inside(v, ranges):
-    x = vtuple(v)
-    return any((r["introduced"] is None or x >= vtuple(r["introduced"])) and
-               (r["fixed"] is None or x < vtuple(r["fixed"])) for r in ranges)
+def in_ranges(version, ranges):
+    current = version_tuple(version)
+    return any((r["introduced"] is None or current >= version_tuple(r["introduced"]))
+               and (r["fixed"] is None or current < version_tuple(r["fixed"]))
+               for r in ranges)
 
 
-def error(code, status, message=None):
-    return status, {"error": {"code": code, "message": message or code.replace("_", " ")}}
+def is_int(value, low, high):
+    return type(value) is int and low <= value <= high
 
 
-def integer(x, lo, hi):
-    return type(x) is int and lo <= x <= hi
+def is_day(value):
+    return type(value) is int and value >= 0
 
 
-def keys(obj, required, optional=()):
-    return isinstance(obj, dict) and set(required) <= set(obj) and set(obj) <= set(required) | set(optional)
+def is_id(value):
+    return isinstance(value, str) and bool(ID_RE.fullmatch(value))
 
 
-def valid_id(x):
-    return isinstance(x, str) and bool(IDENT.fullmatch(x))
+def is_package(value):
+    return isinstance(value, str) and bool(PACKAGE_RE.fullmatch(value))
 
 
-def valid_name(x):
-    return isinstance(x, str) and bool(NAME.fullmatch(x))
+def exact(obj, required, optional=()):
+    return (isinstance(obj, dict) and set(required) <= set(obj)
+            and set(obj) <= set(required) | set(optional))
 
 
-def validate_reset(b):
-    if not keys(b, ("teams", "deployments", "feed_token", "scanner_token", "ops_token")):
+def failure(code, status, message=None):
+    return status, {"error": {"code": code,
+                               "message": message or code.replace("_", " ")}}
+
+
+def build_reset(body):
+    if not exact(body, ("teams", "deployments", "feed_token", "scanner_token", "ops_token")):
+        return None
+    if not isinstance(body["teams"], list) or not isinstance(body["deployments"], list):
+        return None
+    result = fresh_state()
+    tokens = set()
+    for team in body["teams"]:
+        if (not exact(team, ("team_id", "token")) or not is_id(team["team_id"])
+                or not isinstance(team["token"], str) or not team["token"]
+                or team["team_id"] in result["teams"] or team["token"] in tokens):
+            return None
+        result["teams"][team["team_id"]] = {"token": team["token"]}
+        tokens.add(team["token"])
+    for dep in body["deployments"]:
+        if (not exact(dep, ("deployment_id", "team_id", "criticality", "windows"))
+                or not is_id(dep["deployment_id"])
+                or dep["deployment_id"] in result["deployments"]
+                or not is_id(dep["team_id"]) or dep["team_id"] not in result["teams"]
+                or not is_int(dep["criticality"], 1, 5)):
+            return None
+        windows = dep["windows"]
+        if (not isinstance(windows, list) or not windows
+                or any(not is_int(x, 0, 6) for x in windows)
+                or len(set(windows)) != len(windows)):
+            return None
+        result["deployments"][dep["deployment_id"]] = {
+            "team_id": dep["team_id"], "criticality": dep["criticality"],
+            "windows": windows, "packages": {}, "last_scan_day": None}
+    for role in ("feed", "scanner", "ops"):
+        token = body[role + "_token"]
+        if not isinstance(token, str) or not token or token in tokens:
+            return None
+        tokens.add(token)
+        result[role] = token
+        result["tokens"][token] = role
+    for team_id, team in result["teams"].items():
+        result["tokens"][team["token"]] = "team:" + team_id
+    return result
+
+
+def public_deployment(dep_id, dep):
+    return {"deployment_id": dep_id, "team_id": dep["team_id"],
+            "criticality": dep["criticality"], "windows": dep["windows"],
+            "packages": [{"package": p, "version": dep["packages"][p]}
+                         for p in sorted(dep["packages"])],
+            "last_scan_day": dep["last_scan_day"]}
+
+
+def public_advisory(advisory):
+    names = ("advisory_id", "package", "ranges", "severity", "likelihood",
+             "published_day", "exploited_day")
+    return {name: advisory[name] for name in names}
+
+
+def due_offset(severity):
+    if severity >= 90: return 7
+    if severity >= 70: return 30
+    if severity >= 40: return 90
+    return 180
+
+
+def refresh_exposures(state, day):
+    current = {}
+    for dep_id, dep in state["deployments"].items():
+        for advisory_id, advisory in state["advisories"].items():
+            version = dep["packages"].get(advisory["package"])
+            if version is not None and in_ranges(version, advisory["ranges"]):
+                current[dep_id + "/" + advisory_id] = (dep_id, advisory_id, version)
+    for pair, (dep_id, advisory_id, version) in current.items():
+        exposure_id = state["active"].get(pair)
+        if exposure_id is None:
+            count = 1 + sum(1 for item in state["exposures"].values()
+                            if item["deployment_id"] == dep_id
+                            and item["advisory_id"] == advisory_id)
+            exposure_id = pair + "/" + str(count)
+            advisory = state["advisories"][advisory_id]
+            state["exposures"][exposure_id] = {
+                "deployment_id": dep_id, "advisory_id": advisory_id,
+                "package": advisory["package"], "version": version,
+                "opened_day": day, "fix_by": day + due_offset(advisory["severity"]),
+                "closed_day": None}
+            state["active"][pair] = exposure_id
+        else:
+            state["exposures"][exposure_id]["version"] = version
+    for pair, exposure_id in list(state["active"].items()):
+        if pair not in current:
+            state["exposures"][exposure_id]["closed_day"] = day
+            del state["active"][pair]
+
+
+def check_body(action, path, body):
+    """Return None when shape and scalar values are valid; never consult live state."""
+    if not isinstance(body, dict): return False
+    if action == "release":
+        if not exact(body, ("package", "version", "day")) or not is_package(body["package"]) or not is_day(body["day"]): return False
+        try: version_tuple(body["version"])
+        except (ValueError, TypeError): return False
+        return True
+    if action == "advisory":
+        if (not exact(body, ("advisory_id", "package", "ranges", "severity", "likelihood", "day"))
+                or not is_id(body["advisory_id"]) or not is_package(body["package"])
+                or not is_int(body["severity"], 0, 100) or not is_int(body["likelihood"], 0, 1000)
+                or not is_day(body["day"]) or not isinstance(body["ranges"], list)
+                or not 1 <= len(body["ranges"]) <= 10): return False
+        try:
+            for item in body["ranges"]:
+                if not exact(item, ("introduced", "fixed")): return False
+                low, high = item["introduced"], item["fixed"]
+                if low is not None: version_tuple(low)
+                if high is not None: version_tuple(high)
+                if low is not None and high is not None and version_tuple(low) >= version_tuple(high): return False
+        except (ValueError, TypeError): return False
+        return True
+    if action in ("exploited", "plan"):
+        expected = ("day",) if action == "exploited" else ("day", "slots")
+        return (exact(body, expected) and is_day(body["day"])
+                and (action != "plan" or is_int(body["slots"], 0, 1000)))
+    if action == "scan":
+        if not exact(body, ("day", "packages")) or not is_day(body["day"]) or not isinstance(body["packages"], list) or len(body["packages"]) > 30: return False
+        seen = set()
+        try:
+            for item in body["packages"]:
+                if not exact(item, ("package", "version")) or not is_package(item["package"]) or item["package"] in seen: return False
+                version_tuple(item["version"]); seen.add(item["package"])
+        except (ValueError, TypeError): return False
+        return True
+    if action == "change":
+        if not exact(body, ("day",), ("criticality", "windows")) or not is_day(body.get("day")) or not ("criticality" in body or "windows" in body): return False
+        if "criticality" in body and not is_int(body["criticality"], 1, 5): return False
+        if "windows" in body:
+            windows = body["windows"]
+            if not isinstance(windows, list) or not windows or any(not is_int(x, 0, 6) for x in windows) or len(set(windows)) != len(windows): return False
+        return True
+    if action == "token":
+        if not exact(body, ("token", "day"), ("role", "feed", "scanner", "team_id")) or not isinstance(body["token"], str) or not body["token"] or not is_day(body["day"]): return False
+        destinations = int("role" in body) + int("feed" in body) + int("scanner" in body) + int("team_id" in body)
+        if destinations != 1: return False
+        if "role" in body and body["role"] not in ("feed", "scanner"): return False
+        if "feed" in body and body["feed"] not in (True, "feed"): return False
+        if "scanner" in body and body["scanner"] not in (True, "scanner"): return False
+        if "team_id" in body and not is_id(body["team_id"]): return False
+        return True
+    return False
+
+
+class Service:
+    def __init__(self, conn): self.conn = conn
+
+    def reply(self, status, payload=None): return status, payload
+
+    def request(self, method, path, query, headers, raw_body):
+        c = self.conn
+        c.execute("BEGIN IMMEDIATE")
+        try:
+            if path == "/health" and method == "GET":
+                c.execute("COMMIT"); return 200, {"status": "ok"}
+            if path.startswith("/_test/"):
+                result = self.test_route(method, path, raw_body)
+                c.execute("COMMIT"); return result
+            state = json.loads(c.execute("SELECT value FROM main_state WHERE singleton=1").fetchone()[0])
+            token_header = headers.get("Authorization", "")
+            token = token_header[7:] if token_header.startswith("Bearer ") else ""
+            caller = state["tokens"].get(token)
+            if caller is None:
+                c.execute("COMMIT"); return failure("unauthenticated", 401)
+            role = caller.split(":", 1)[0]
+            shape = self.route_shape(method, path)
+            if shape is None:
+                c.execute("COMMIT"); return failure("not_found", 404)
+            action, path_id = shape
+            if not self.allowed(role, action):
+                c.execute("COMMIT"); return failure("forbidden", 403)
+            # Path identifiers and ownership are checked before parsing the body.
+            path_error = self.path_state_error(state, role, caller, action, path_id)
+            if path_error:
+                c.execute("COMMIT"); return path_error
+            body = None
+            if method == "POST":
+                try:
+                    if len(raw_body) == 0 or len(raw_body) > 2_000_000: raise ValueError()
+                    body = json.loads(raw_body)
+                except (ValueError, json.JSONDecodeError):
+                    c.execute("COMMIT"); return failure("validation_failed", 422)
+                if not check_body(action, path, body):
+                    c.execute("COMMIT"); return failure("validation_failed", 422)
+            idem = method == "POST" and action in {"release", "advisory", "exploited", "scan", "change", "token", "plan"}
+            key = headers.get("Idempotency-Key", "") if idem else ""
+            if idem and not 1 <= len(key) <= 200:
+                c.execute("COMMIT"); return failure("validation_failed", 422)
+            request = compact(body)
+            if idem:
+                saved = c.execute("SELECT path,request,status,response FROM idempotency WHERE caller=? AND key=?", (caller, key)).fetchone()
+                if saved:
+                    c.execute("COMMIT")
+                    if saved[0] != path or saved[1] != request: return failure("idempotency_key_reuse", 409)
+                    return saved[2], json.loads(saved[3]) if saved[3] is not None else None
+            if body is not None and body.get("day", 0) < state["day"]:
+                result = failure("stale_time", 409)
+            else:
+                result = self.apply(state, action, path_id, body, query, role, caller)
+            status, payload = result
+            if status in (200, 201) and body is not None and "day" in body:
+                state["day"] = max(state["day"], body["day"])
+                c.execute("UPDATE main_state SET value=? WHERE singleton=1", (compact(state),))
+            if idem:
+                c.execute("INSERT INTO idempotency VALUES (?,?,?,?,?,?)", (caller, key, path, request, status, compact(payload) if payload is not None else None))
+            c.execute("COMMIT")
+            return result
+        except BaseException:
+            try: c.execute("ROLLBACK")
+            except sqlite3.Error: pass
+            raise
+
+    def route_shape(self, method, path):
+        parts = path.split("/")
+        if method == "POST" and path == "/releases": return "release", None
+        if method == "POST" and path == "/advisories": return "advisory", None
+        if method == "POST" and len(parts) == 4 and parts[1] == "advisories" and parts[3] == "exploited": return "exploited", parts[2]
+        if method == "GET" and len(parts) == 3 and parts[1] == "advisories": return "read_advisory", parts[2]
+        if method == "POST" and len(parts) == 4 and parts[1] == "deployments" and parts[3] == "scans": return "scan", parts[2]
+        if method == "POST" and len(parts) == 4 and parts[1] == "deployments" and parts[3] == "changes": return "change", parts[2]
+        if method == "GET" and len(parts) == 3 and parts[1] == "deployments": return "read_deployment", parts[2]
+        if method == "POST" and path == "/tokens": return "token", None
+        if method == "POST" and path == "/plans": return "plan", None
+        if method == "GET" and path == "/exposures": return "read_exposures", None
+        if method == "GET" and path == "/summary": return "read_summary", None
+        return None
+
+    def allowed(self, role, action):
+        if role == "feed": return action in {"release", "advisory", "exploited"}
+        if role == "scanner": return action == "scan"
+        if role == "ops": return action in {"read_advisory", "read_deployment", "read_exposures", "read_summary", "change", "token", "plan"}
+        if role == "team": return action in {"read_deployment", "read_exposures"}
         return False
-    if not isinstance(b["teams"], list) or not isinstance(b["deployments"], list):
-        return False
-    s = json.loads(json.dumps(EMPTY))
-    seen = set()
-    for t in b["teams"]:
-        if not keys(t, ("team_id", "token")) or not valid_id(t["team_id"]) or not isinstance(t["token"], str) or not t["token"] or t["team_id"] in s["teams"]:
-            return False
-        s["teams"][t["team_id"]] = {"token": t["token"]}
-        if t["token"] in seen: return False
-        seen.add(t["token"])
-    for d in b["deployments"]:
-        if not keys(d, ("deployment_id", "team_id", "criticality", "windows")) or not valid_id(d["deployment_id"]) or d["deployment_id"] in s["deployments"] or d["team_id"] not in s["teams"] or not integer(d["criticality"], 1, 5): return False
-        w = d["windows"]
-        if not isinstance(w, list) or not w or any(not integer(x, 0, 6) for x in w) or len(set(w)) != len(w): return False
-        s["deployments"][d["deployment_id"]] = {"team_id": d["team_id"], "criticality": d["criticality"], "windows": w, "packages": {}, "last_scan_day": None}
-    all_tokens = [b[x] for x in ("feed_token", "scanner_token", "ops_token")]
-    if any(not isinstance(t, str) or not t for t in all_tokens) or len(set(all_tokens + list(seen))) != len(all_tokens) + len(seen): return False
-    s["feed"], s["scanner"], s["ops"] = all_tokens
-    for team, info in s["teams"].items(): s["tokens"][info["token"]] = "team:" + team
-    for role, tok in zip(("feed", "scanner", "ops"), all_tokens): s["tokens"][tok] = role
-    return s
 
+    def path_state_error(self, state, role, caller, action, path_id):
+        if action in {"exploited", "read_advisory"}:
+            if not is_id(path_id) or path_id not in state["advisories"]: return failure("not_found", 404)
+        if action in {"scan", "change", "read_deployment"}:
+            if not is_id(path_id) or path_id not in state["deployments"]: return failure("not_found", 404)
+            if role == "team" and state["deployments"][path_id]["team_id"] != caller[5:]: return failure("not_found", 404)
+        return None
 
-def fix_days(severity): return 7 if severity >= 90 else 30 if severity >= 70 else 90 if severity >= 40 else 180
+    def test_route(self, method, path, raw_body):
+        c = self.conn
+        if method == "GET" and path == "/_test/export":
+            state = json.loads(c.execute("SELECT value FROM main_state WHERE singleton=1").fetchone()[0])
+            retries = c.execute("SELECT caller,key,path,request,status,response FROM idempotency ORDER BY caller,key").fetchall()
+            retries = [[*row[:5], json.loads(row[5]) if row[5] is not None else None] for row in retries]
+            data = {"state": state, "idempotency": retries}
+            signature = self.sign(c, data)
+            return 200, {"format": "exposure-stage-1", **data, "integrity": signature}
+        if method == "POST" and path in ("/_test/reset", "/_test/import"):
+            try:
+                if not raw_body or len(raw_body) > 10_000_000: raise ValueError()
+                body = json.loads(raw_body)
+            except (ValueError, json.JSONDecodeError): return failure("validation_failed", 422)
+            if path == "/_test/reset":
+                state = build_reset(body)
+                if state is None: return failure("validation_failed", 422)
+                c.execute("UPDATE main_state SET value=? WHERE singleton=1", (compact(state),))
+                c.execute("DELETE FROM idempotency")
+                return 204, None
+            if not self.validate_import(c, body): return failure("validation_failed", 422)
+            c.execute("UPDATE main_state SET value=? WHERE singleton=1", (compact(body["state"]),))
+            c.execute("DELETE FROM idempotency")
+            for row in body["idempotency"]:
+                c.execute("INSERT INTO idempotency VALUES (?,?,?,?,?,?)", (row[0], row[1], row[2], row[3], row[4], compact(row[5]) if row[5] is not None else None))
+            return 204, None
+        return failure("not_found", 404)
 
+    def sign(self, conn, data):
+        key = bytes.fromhex(conn.execute("SELECT value FROM instance_key WHERE singleton=1").fetchone()[0])
+        return hmac.new(key, compact(data).encode(), hashlib.sha256).hexdigest()
 
-def exposure_snapshot(s, day):
-    want = {}
-    for did, d in s["deployments"].items():
-        for aid, a in s["advisories"].items():
-            ver = d["packages"].get(a["package"])
-            if ver is not None and inside(ver, a["ranges"]): want[did + "/" + aid] = (did, aid, a["package"], ver)
-    for k, (did, aid, pkg, ver) in want.items():
-        current = s["active"].get(k)
-        if current is None:
-            n = 1 + sum(1 for e in s["exposures"].values() if e["deployment_id"] == did and e["advisory_id"] == aid)
-            eid = f"{did}/{aid}/{n}"
-            s["exposures"][eid] = {"deployment_id": did, "advisory_id": aid, "package": pkg, "version": ver, "opened_day": day, "fix_by": day + fix_days(s["advisories"][aid]["severity"]), "open": True}
-            s["active"][k] = eid
-        else: s["exposures"][current]["version"] = ver
-    for k, eid in list(s["active"].items()):
-        if k not in want:
-            s["exposures"][eid]["open"] = False
-            s["exposures"][eid]["closed_day"] = day
-            del s["active"][k]
+    def validate_import(self, conn, body):
+        if not exact(body, ("format", "state", "idempotency", "integrity")) or body["format"] != "exposure-stage-1" or not isinstance(body["state"], dict) or not isinstance(body["idempotency"], list) or not isinstance(body["integrity"], str): return False
+        data = {"state": body["state"], "idempotency": body["idempotency"]}
+        if not hmac.compare_digest(body["integrity"], self.sign(conn, data)): return False
+        state = body["state"]
+        required = set(fresh_state())
+        if set(state) != required or not isinstance(state["deployments"], dict) or not isinstance(state["advisories"], dict) or not is_day(state["day"]): return False
+        if not isinstance(state["tokens"], dict) or not isinstance(state["exposures"], dict) or not isinstance(state["plans"], dict): return False
+        for item in body["idempotency"]:
+            if (not isinstance(item, list) or len(item) != 6 or not isinstance(item[0], str)
+                    or not isinstance(item[1], str) or not isinstance(item[2], str)
+                    or not isinstance(item[3], str) or not is_int(item[4], 100, 599)):
+                return False
+        return True
 
+    def apply(self, state, action, path_id, body, query, role, caller):
+        if action == "read_deployment": return 200, {"deployment": public_deployment(path_id, state["deployments"][path_id])}
+        if action == "read_advisory": return 200, {"advisory": public_advisory(state["advisories"][path_id])}
+        if action == "read_exposures": return self.list_exposures(state, query, role, caller)
+        if action == "read_summary": return 200, self.summary(state)
+        day = body["day"]
+        if action == "release":
+            versions = state["releases"].setdefault(body["package"], [])
+            if any(row["version"] == body["version"] for row in versions): return failure("already_released", 409)
+            versions.append({"version": body["version"], "day": day})
+            versions.sort(key=lambda row: version_tuple(row["version"]))
+            return 201, {"release": {"package": body["package"], "version": body["version"], "day": day}}
+        if action == "advisory":
+            advisory_id = body["advisory_id"]
+            if advisory_id in state["advisories"]: return failure("already_exists", 409)
+            state["advisories"][advisory_id] = {
+                "advisory_id": advisory_id, "package": body["package"], "ranges": body["ranges"],
+                "severity": body["severity"], "likelihood": body["likelihood"],
+                "published_day": day, "exploited_day": None}
+            refresh_exposures(state, day)
+            return 201, {"advisory": public_advisory(state["advisories"][advisory_id])}
+        if action == "exploited":
+            advisory = state["advisories"][path_id]
+            if advisory["exploited_day"] is not None: return failure("already_exploited", 409)
+            advisory["exploited_day"] = day
+            return 200, {"advisory": public_advisory(advisory)}
+        if action == "scan":
+            dep = state["deployments"][path_id]
+            for item in body["packages"]:
+                if not any(row["version"] == item["version"] and row["day"] <= day
+                           for row in state["releases"].get(item["package"], [])):
+                    return failure("unknown_release", 409)
+            dep["packages"] = {item["package"]: item["version"] for item in body["packages"]}
+            dep["last_scan_day"] = day
+            state["scans"].setdefault(path_id, []).append({"day": day, "packages": dep["packages"].copy()})
+            refresh_exposures(state, day)
+            return 200, {"deployment": public_deployment(path_id, dep)}
+        if action == "change":
+            dep = state["deployments"][path_id]
+            if "criticality" in body: dep["criticality"] = body["criticality"]
+            if "windows" in body: dep["windows"] = body["windows"]
+            change = {key: value for key, value in body.items() if key != "day"}
+            state["changes"].setdefault(path_id, []).append({"day": day, **change})
+            return 200, {"deployment": public_deployment(path_id, dep)}
+        if action == "token": return self.change_token(state, body)
+        if action == "plan":
+            plan_id = str(day)
+            if plan_id in state["plans"]: return failure("already_planned", 409)
+            plan = self.make_plan(state, day, body["slots"])
+            state["plans"][plan_id] = plan
+            return 201, {"plan": plan}
+        return failure("not_found", 404)
 
-def public_advisory(a):
-    return {k: a[k] for k in ("advisory_id", "package", "ranges", "severity", "likelihood", "published_day", "exploited_day")}
+    def change_token(self, state, body):
+        if "team_id" in body:
+            if body["team_id"] not in state["teams"]: return failure("not_found", 404)
+            target = "team:" + body["team_id"]
+        else:
+            target = body.get("role") or ("feed" if "feed" in body else "scanner")
+        new_token = body["token"]
+        if new_token in state["tokens"] or new_token in state["retired"]: return failure("token_taken", 409)
+        old = next((token for token, owner in state["tokens"].items() if owner == target), None)
+        if old is not None:
+            del state["tokens"][old]
+            state["retired"].append(old)
+        state["tokens"][new_token] = target
+        if target.startswith("team:"): state["teams"][target[5:]]["token"] = new_token
+        else: state[target] = new_token
+        return 200, {"token": {"team_id": target[5:] if target.startswith("team:") else target,
+                                "day": body["day"]}}
+
+    def list_exposures(self, state, query, role, caller):
+        allowed = {"deployment_id", "limit", "after"}
+        if set(query) - allowed or any(len(values) != 1 for values in query.values()): return failure("validation_failed", 422)
+        dep_filter = query.get("deployment_id", [None])[0]
+        after = query.get("after", [None])[0]
+        try: limit = int(query.get("limit", ["100"])[0])
+        except ValueError: return failure("validation_failed", 422)
+        if not is_int(limit, 1, 500): return failure("validation_failed", 422)
+        if after is not None:
+            parts = after.split("/")
+            if len(parts) != 2 or not all(is_id(part) for part in parts): return failure("validation_failed", 422)
+        if dep_filter is not None:
+            if not is_id(dep_filter) or dep_filter not in state["deployments"]: return failure("not_found", 404)
+            if role == "team" and state["deployments"][dep_filter]["team_id"] != caller[5:]: return failure("not_found", 404)
+        rows = []
+        for item in state["exposures"].values():
+            if item["closed_day"] is not None: continue
+            dep_id, advisory_id = item["deployment_id"], item["advisory_id"]
+            dep = state["deployments"][dep_id]
+            if dep_filter is not None and dep_id != dep_filter: continue
+            if role == "team" and dep["team_id"] != caller[5:]: continue
+            if after is not None and (dep_id, advisory_id) <= tuple(after.split("/")): continue
+            advisory = state["advisories"][advisory_id]
+            rows.append({"deployment_id": dep_id, "advisory_id": advisory_id,
+                         "package": item["package"], "version": item["version"],
+                         "opened_day": item["opened_day"], "fix_by": item["fix_by"],
+                         "exploited": advisory["exploited_day"] is not None,
+                         "overdue": state["day"] > item["fix_by"]})
+        rows.sort(key=lambda row: (row["deployment_id"], row["advisory_id"]))
+        return 200, {"exposures": rows[:limit], "has_more": len(rows) > limit}
+
+    def summary(self, state):
+        open_items = [item for item in state["exposures"].values() if item["closed_day"] is None]
+        overdue = exploited = risk = 0
+        for item in open_items:
+            advisory = state["advisories"][item["advisory_id"]]
+            dep = state["deployments"][item["deployment_id"]]
+            late = state["day"] > item["fix_by"]
+            is_exploited = advisory["exploited_day"] is not None
+            overdue += int(late); exploited += int(is_exploited)
+            risk += dep["criticality"] * advisory["severity"] * (10 if is_exploited else 1) * (5 if late else 1)
+        return {"day": state["day"], "open_exposures": len(open_items),
+                "overdue": overdue, "exploited_open": exploited, "risk": risk}
+
+    def make_plan(self, state, day, slots):
+        upgrades, selected = [], set()
+        while len(upgrades) < slots:
+            candidates = []
+            for item in state["exposures"].values():
+                if item["closed_day"] is not None: continue
+                dep_id, advisory_id, package = item["deployment_id"], item["advisory_id"], item["package"]
+                dep = state["deployments"][dep_id]
+                if day % 7 not in dep["windows"] or (dep_id, package) in selected: continue
+                current = dep["packages"].get(package)
+                if current is None: continue
+                advisory = state["advisories"][advisory_id]
+                newer = [release["version"] for release in state["releases"].get(package, [])
+                         if release["day"] <= day and version_tuple(release["version"]) > version_tuple(current)
+                         and not in_ranges(release["version"], advisory["ranges"])]
+                if not newer: continue
+                version = min(newer, key=version_tuple)
+                late = day > item["fix_by"]
+                exploited = advisory["exploited_day"] is not None and advisory["exploited_day"] <= day
+                weight = dep["criticality"] * advisory["severity"] * (10 if exploited else 1) * (5 if late else 1)
+                candidates.append((-weight, dep_id, advisory_id, package, version))
+            if not candidates: break
+            _, dep_id, advisory_id, package, version = min(candidates)
+            upgrades.append({"deployment_id": dep_id, "package": package, "version": version})
+            selected.add((dep_id, package))
+        return {"day": day, "slots": slots, "upgrades": upgrades}
 
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
-    def log_message(self, *_): pass
-    def send(self, status, data=None):
-        raw = b"" if data is None else json.dumps(data, separators=(",", ":")).encode()
+    def log_message(self, _format, *args): pass
+
+    def respond(self, status, payload=None):
+        data = b"" if payload is None else compact(payload).encode()
         self.send_response(status)
-        if data is not None: self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(raw)))
+        if payload is not None: self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
         self.end_headers()
-        if raw: self.wfile.write(raw)
-    def body(self):
-        try:
-            n = int(self.headers.get("Content-Length", "0"))
-            if n <= 0 or n > 1_000_000: raise ValueError()
-            return json.loads(self.rfile.read(n))
-        except Exception: raise ValueError("malformed JSON")
+        if data: self.wfile.write(data)
+
     def do_GET(self): self.handle()
     def do_POST(self): self.handle()
+
     def handle(self):
         try:
-            with LOCK:
-                status, result = self.route()
-                self.send(status, result)
+            parsed = urlsplit(self.path)
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length) if 0 <= length <= 10_000_000 else b""
+            with GUARD:
+                conn = connect()
+                try:
+                    status, payload = Service(conn).request(self.command, parsed.path,
+                                                            parse_qs(parsed.query, keep_blank_values=True),
+                                                            self.headers, raw)
+                finally: conn.close()
+            self.respond(status, payload)
         except (BrokenPipeError, ConnectionResetError): pass
         except Exception:
-            self.send(422, {"error": {"code": "validation_failed", "message": "invalid request"}})
-    def route(self):
-        u = urlsplit(self.path); path = u.path; method = self.command
-        if method == "GET" and path == "/health": return 200, {"status": "ok"}
-        if path == "/_test/reset" and method == "POST":
-            b = self.body(); s = validate_reset(b)
-            if not s: return error("validation_failed", 422)
-            with db() as c: c.execute("DELETE FROM retries")
-            save(s); return 204, None
-        if path == "/_test/import" and method == "POST":
-            b = self.body()
-            try:
-                if not isinstance(b, dict) or b.get("format") != "exposure-stage-1" or not isinstance(b.get("state"), dict) or not isinstance(b.get("retries"), list): raise ValueError()
-                s = b["state"]
-                if not isinstance(s.get("deployments"), dict) or not isinstance(s.get("advisories"), dict): raise ValueError()
-                with db() as c:
-                    c.execute("DELETE FROM retries")
-                    for r in b["retries"]: c.execute("INSERT INTO retries VALUES (?,?,?,?,?,?)", tuple(r))
-                    c.execute("UPDATE state SET body=? WHERE id=1", (json.dumps(s),))
-                return 204, None
-            except Exception: return error("validation_failed", 422)
-        if path == "/_test/export" and method == "GET":
-            with db() as c: rows = c.execute("SELECT caller,key,path,body,status,response FROM retries ORDER BY caller,key").fetchall()
-            return 200, {"format": "exposure-stage-1", "state": state(), "retries": rows}
-        auth = self.headers.get("Authorization", "")
-        token = auth[7:] if auth.startswith("Bearer ") else ""
-        s = state(); caller = s["tokens"].get(token)
-        if caller is None: return error("unauthenticated", 401)
-        role = caller.split(":", 1)[0]
-        if role == "team": role = "team"
-        read = method == "GET" and (path in ("/summary", "/exposures") or path.startswith("/deployments/") or path.startswith("/advisories/"))
-        allowed = ((role == "feed" and path in ("/releases", "/advisories") or role == "feed" and path.endswith("/exploited")) or
-                   role == "scanner" and path.startswith("/deployments/") and path.endswith("/scans") or
-                   role == "ops" or role == "team" and read)
-        if not allowed: return error("forbidden", 403)
-        try: b = self.body() if method == "POST" else None
-        except ValueError: return error("validation_failed", 422)
-        key = self.headers.get("Idempotency-Key") if method == "POST" and path in ("/releases", "/advisories", "/plans", "/tokens") or method == "POST" and (path.endswith("/exploited") or path.endswith("/scans") or path.endswith("/changes")) else None
-        idem = key is not None or (method == "POST" and (path in ("/releases", "/advisories", "/plans", "/tokens") or path.endswith(("/exploited", "/scans", "/changes"))))
-        if idem and (not isinstance(key, str) or not 1 <= len(key) <= 200): return error("validation_failed", 422)
-        bodytext = json.dumps(b, sort_keys=True, separators=(",", ":")) if b is not None else ""
-        if idem:
-            with db() as c: row = c.execute("SELECT path,body,status,response FROM retries WHERE caller=? AND key=?", (caller, key)).fetchone()
-            if row:
-                if row[0] != path or row[1] != bodytext: return error("idempotency_key_reuse", 409)
-                return row[2], json.loads(row[3]) if row[3] else None
-        status, out = self.operation(s, role, caller, method, path, parse_qs(u.query), b)
-        if idem:
-            with db() as c: c.execute("INSERT OR IGNORE INTO retries VALUES (?,?,?,?,?,?)", (caller, key, path, bodytext, status, json.dumps(out) if out is not None else None))
-        return status, out
-
-    def operation(self, s, role, caller, method, path, q, b):
-        if method == "GET" and path.startswith("/deployments/"):
-            did = path.split("/")[2]; d = s["deployments"].get(did)
-            if not d or role == "team" and d["team_id"] != caller[5:]: return error("not_found",404)
-            return 200,{"deployment":{"deployment_id":did,"team_id":d["team_id"],"criticality":d["criticality"],"windows":d["windows"],"packages":[{"package":p,"version":v} for p,v in sorted(d["packages"].items())],"last_scan_day":d["last_scan_day"]}}
-        if method == "GET" and path.startswith("/advisories/"):
-            a=s["advisories"].get(path.split("/")[2]); return (200,{"advisory":public_advisory(a)}) if a else error("not_found",404)
-        if method == "GET" and path == "/exposures":
-            did=q.get("deployment_id",[None])[0]; after=q.get("after",[None])[0]
-            try: limit=int(q.get("limit",["100"])[0])
-            except ValueError: return error("validation_failed",422)
-            if not integer(limit,1,500) or after is not None and (after.count("/")!=1 or not all(valid_id(x) for x in after.split("/"))): return error("validation_failed",422)
-            if did is not None and (did not in s["deployments"] or role=="team" and s["deployments"][did]["team_id"]!=caller[5:]): return error("not_found",404)
-            rows=[]
-            for e in s["exposures"].values():
-                if not e["open"] or did and e["deployment_id"]!=did or role=="team" and s["deployments"][e["deployment_id"]]["team_id"]!=caller[5:]: continue
-                a=s["advisories"][e["advisory_id"]]; d=s["deployments"][e["deployment_id"]]
-                row={k:e[k] for k in ("deployment_id","advisory_id","package","version","opened_day","fix_by")}; row.update(exploited=a["exploited_day"] is not None,overdue=s["day"]>e["fix_by"]); rows.append(row)
-            rows.sort(key=lambda x:(x["deployment_id"],x["advisory_id"]))
-            if after: rows=[x for x in rows if (x["deployment_id"],x["advisory_id"])>tuple(after.split("/"))]
-            return 200,{"exposures":rows[:limit],"has_more":len(rows)>limit}
-        if method=="GET" and path=="/summary":
-            es=[e for e in s["exposures"].values() if e["open"]]; total=over=expl=0
-            for e in es:
-                a=s["advisories"][e["advisory_id"]]; d=s["deployments"][e["deployment_id"]]; late=s["day"]>e["fix_by"]; exp=a["exploited_day"] is not None and a["exploited_day"]<=s["day"]
-                over+=late; expl+=exp; total+=d["criticality"]*a["severity"]*(10 if exp else 1)*(5 if late else 1)
-            return 200,{"day":s["day"],"open_exposures":len(es),"overdue":over,"exploited_open":expl,"risk":total}
-        return self.mutate(s,role,caller,method,path,b)
-
-    def mutate(self, s, role, caller, method, path, b):
-        if method != "POST" or not isinstance(b, dict): return error("not_found",404)
-        # Resolve and validate paths before inspecting the current day or mutable state.
-        parts=path.strip("/").split("/")
-        op=parts[0]
-        if op=="releases" and len(parts)==1:
-            if not keys(b,("package","version","day")) or not valid_name(b["package"]) or not integer(b["day"],0,2**63-1): return error("validation_failed",422)
-            try: vtuple(b["version"])
-            except (ValueError,TypeError): return error("validation_failed",422)
-            action="release"
-        elif op=="advisories" and len(parts)==1:
-            if not keys(b,("advisory_id","package","ranges","severity","likelihood","day")) or not valid_id(b["advisory_id"]) or not valid_name(b["package"]) or not integer(b["severity"],0,100) or not integer(b["likelihood"],0,1000) or not integer(b["day"],0,2**63-1) or not isinstance(b["ranges"],list) or not 1<=len(b["ranges"])<=10: return error("validation_failed",422)
-            try:
-                for r in b["ranges"]:
-                    if not keys(r,("introduced","fixed")): raise ValueError()
-                    if r["introduced"] is not None: vtuple(r["introduced"])
-                    if r["fixed"] is not None: vtuple(r["fixed"])
-                    if r["introduced"] is not None and r["fixed"] is not None and vtuple(r["introduced"])>=vtuple(r["fixed"]): raise ValueError()
-            except (ValueError,TypeError): return error("validation_failed",422)
-            action="advisory"
-        elif op=="advisories" and len(parts)==3 and parts[2]=="exploited":
-            if not valid_id(parts[1]) or not keys(b,("day",)) or not integer(b["day"],0,2**63-1): return error("validation_failed",422)
-            action="exploited"
-        elif op=="deployments" and len(parts)==3 and parts[2]=="scans":
-            if not valid_id(parts[1]) or not keys(b,("day","packages")) or not integer(b["day"],0,2**63-1) or not isinstance(b["packages"],list): return error("validation_failed",422)
-            seen=set()
-            for p in b["packages"]:
-                if not keys(p,("package","version")) or not valid_name(p["package"]) or p["package"] in seen: return error("validation_failed",422)
-                seen.add(p["package"])
-                try: vtuple(p["version"])
-                except (ValueError,TypeError): return error("validation_failed",422)
-            action="scan"
-        elif op=="deployments" and len(parts)==3 and parts[2]=="changes":
-            if not valid_id(parts[1]) or not keys(b,("day",),("criticality","windows")) or not integer(b.get("day"),0,2**63-1) or not ("criticality" in b or "windows" in b): return error("validation_failed",422)
-            if "criticality" in b and not integer(b["criticality"],1,5): return error("validation_failed",422)
-            if "windows" in b and (not isinstance(b["windows"],list) or not b["windows"] or any(not integer(x,0,6) for x in b["windows"]) or len(set(b["windows"]))!=len(b["windows"])): return error("validation_failed",422)
-            action="change"
-        elif op=="tokens" and len(parts)==1:
-            if not keys(b,("token","day"),("role","feed","scanner","team_id")) or not isinstance(b["token"],str) or not b["token"] or not integer(b["day"],0,2**63-1): return error("validation_failed",422)
-            choices=[x for x in ("role","feed","scanner") if x in b]
-            if len(choices)+("team_id" in b)!=1: return error("validation_failed",422)
-            if "role" in b and b["role"] not in ("feed","scanner"): return error("validation_failed",422)
-            if "team_id" in b and not valid_id(b["team_id"]): return error("validation_failed",422)
-            action="token"
-        elif op=="plans" and len(parts)==1:
-            if not keys(b,("day","slots")) or not integer(b["day"],0,2**63-1) or not integer(b["slots"],0,1000): return error("validation_failed",422)
-            action="plan"
-        else: return error("not_found",404)
-        day=b["day"]
-        if day<s["day"]: return error("stale_time",409)
-        if action=="release":
-            if (b["package"],b["version"]) in [tuple(x) for x in s["releases"].get(b["package"],[])]: return error("already_released",409)
-            s["releases"].setdefault(b["package"],[]).append([b["version"],day]); s["releases"][b["package"]].sort(key=lambda x:vtuple(x[0]))
-            out={"release":{"package":b["package"],"version":b["version"],"day":day}}; status=201
-        elif action=="advisory":
-            aid=b["advisory_id"]
-            if aid in s["advisories"]: return error("already_exists",409)
-            s["advisories"][aid]={"advisory_id":aid,"package":b["package"],"ranges":b["ranges"],"severity":b["severity"],"likelihood":b["likelihood"],"published_day":day,"exploited_day":None}
-            exposure_snapshot(s,day); out={"advisory":public_advisory(s["advisories"][aid])}; status=201
-        elif action=="exploited":
-            aid=parts[1]
-            if aid not in s["advisories"]: return error("not_found",404)
-            a=s["advisories"][aid]
-            if a["exploited_day"] is not None: return error("already_exploited",409)
-            a["exploited_day"]=day; out={"advisory":public_advisory(a)}; status=200
-        elif action=="scan":
-            did=parts[1]
-            if did not in s["deployments"]: return error("not_found",404)
-            for p in b["packages"]:
-                if p["package"] not in s["releases"] or not any(x[0]==p["version"] and x[1]<=day for x in s["releases"][p["package"]]): return error("unknown_release",409)
-            d=s["deployments"][did]; d["packages"]={p["package"]:p["version"] for p in b["packages"]}; d["last_scan_day"]=day
-            s["scans"].setdefault(did,[]).append({"day":day,"packages":d["packages"].copy()}); exposure_snapshot(s,day)
-            out={"deployment":{"deployment_id":did,"team_id":d["team_id"],"criticality":d["criticality"],"windows":d["windows"],"packages":[{"package":p,"version":v} for p,v in sorted(d["packages"].items())],"last_scan_day":day}}; status=200
-        elif action=="change":
-            did=parts[1]
-            if did not in s["deployments"]: return error("not_found",404)
-            d=s["deployments"][did]
-            if "criticality" in b: d["criticality"]=b["criticality"]
-            if "windows" in b: d["windows"]=b["windows"]
-            s["changes"].setdefault(did,[]).append({k:b[k] for k in b if k!="day"}|{"day":day})
-            out={"deployment":{"deployment_id":did,"team_id":d["team_id"],"criticality":d["criticality"],"windows":d["windows"],"packages":[{"package":p,"version":v} for p,v in sorted(d["packages"].items())],"last_scan_day":d["last_scan_day"]}}; status=200
-        elif action=="token":
-            if "team_id" in b:
-                target="team:"+b["team_id"]
-                if b["team_id"] not in s["teams"]: return error("not_found",404)
-            else: target=b.get("role") or ("feed" if "feed" in b else "scanner")
-            if b["token"] in s["tokens"] or b["token"] in s["retired"]: return error("token_taken",409)
-            old=next((t for t,r in s["tokens"].items() if r==target),None)
-            if old: del s["tokens"][old]; s["retired"].append(old)
-            s["tokens"][b["token"]]=target
-            if target.startswith("team:"): s["teams"][target[5:]]["token"]=b["token"]
-            else: s[target]=b["token"]
-            out={"token":{"team_id":target[5:] if target.startswith("team:") else target,"day":day}}; status=200
-        else:
-            if day in s["plans"]: return error("already_planned",409)
-            outplan=self.make_plan(s,day,b["slots"]); s["plans"][day]=outplan; status=201; out={"plan":outplan}
-        s["day"]=max(s["day"],day)
-        save(s)
-        return status,out
-
-    def make_plan(self,s,day,slots):
-        upgrades=[]; used=set(); releases=s["releases"]
-        while len(upgrades)<slots:
-            options=[]
-            for eid,e in s["exposures"].items():
-                if not e["open"]: continue
-                did,pkg,aid=e["deployment_id"],e["package"],e["advisory_id"]; d=s["deployments"][did]; a=s["advisories"][aid]
-                if day%7 not in d["windows"] or (did,pkg) in used: continue
-                newer=[v for v,pub in releases.get(pkg,[]) if pub<=day and vtuple(v)>vtuple(d["packages"].get(pkg,"0.0.0")) and not inside(v,a["ranges"])]
-                if newer:
-                    late=day>e["fix_by"]; exp=a["exploited_day"] is not None and a["exploited_day"]<=day
-                    score=d["criticality"]*a["severity"]*(10 if exp else 1)*(5 if late else 1)
-                    options.append(( -score,did,aid,pkg,sorted(newer,key=vtuple)[0]))
-            if not options: break
-            _,did,aid,pkg,version=min(options)
-            upgrades.append({"deployment_id":did,"package":pkg,"version":version}); used.add((did,pkg))
-            # A plan is a recommendation; only a later scanner report changes the fleet.
-        return {"day":day,"slots":slots,"upgrades":upgrades}
+            try: self.respond(500, {"error": {"code": "internal_error", "message": "internal error"}})
+            except (BrokenPipeError, ConnectionResetError): pass
 
 
 def main():
-    with db(): pass
-    host=ThreadingHTTPServer(("0.0.0.0",int(os.environ.get("PORT","8080"))),Handler)
-    host.daemon_threads=True
-    host.serve_forever()
+    with connect() as c: pass
+    server = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
+    server.daemon_threads = True
+    server.serve_forever()
 
 
-if __name__=="__main__": main()
-
+if __name__ == "__main__": main()

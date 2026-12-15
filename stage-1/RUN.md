@@ -4,19 +4,16 @@ Build and start the service from this directory:
 
 ```sh
 docker build -t exposure-stage-1 .
-docker run --rm -d --name exposure-stage-1 -p 8080:8080 -e PORT=8080 -v exposure-data:/data exposure-stage-1
+docker run -d --name exposure-stage-1 -p 8080:8080 -e PORT=8080 -v exposure-data:/data exposure-stage-1
 ```
 
-The service is ready when `curl -i http://localhost:8080/health` returns HTTP 200. State is
-stored in the `/data` volume and survives container restarts. The image needs no network
-access while it runs.
+Check readiness with `curl -i http://localhost:8080/health`; it returns HTTP 200 when ready.
+The named `exposure-data` volume keeps accepted state and idempotent responses across
+container restarts. The service uses only the Python standard library at run time and makes
+no outbound requests.
 
-Stop the service with:
+Stop the container with `docker stop exposure-stage-1`.
 
-```sh
-docker stop exposure-stage-1
-```
-
-All other requests use JSON. Protected requests send `Authorization: Bearer <token>`.
-State-changing operations require an `Idempotency-Key` header. The test reset and transfer
-routes are `POST /_test/reset`, `GET /_test/export`, and `POST /_test/import`.
+Protected requests send `Authorization: Bearer <token>`. State-changing API requests require
+an `Idempotency-Key` header. Test state reset and transfer use `POST /_test/reset`,
+`GET /_test/export`, and `POST /_test/import`.
