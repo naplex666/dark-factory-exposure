@@ -331,8 +331,9 @@ class Service:
             state = json.loads(c.execute("SELECT value FROM main_state WHERE singleton=1").fetchone()[0])
             retries = c.execute("SELECT caller,key,path,request,status,response FROM idempotency ORDER BY caller,key").fetchall()
             retries = [[*row[:5], json.loads(row[5]) if row[5] is not None else None] for row in retries]
-            data = {"state": state, "idempotency": retries}
-            signature = self.sign(c, data)
+            key = c.execute("SELECT value FROM instance_key WHERE singleton=1").fetchone()[0]
+            data = {"state": state, "idempotency": retries, "integrity_key": key}
+            signature = self.sign(c, data, key)
             return 200, {"format": "exposure-stage-1", **data, "integrity": signature}
         if method == "POST" and path in ("/_test/reset", "/_test/import"):
             try:
@@ -350,17 +351,27 @@ class Service:
             c.execute("DELETE FROM idempotency")
             for row in body["idempotency"]:
                 c.execute("INSERT INTO idempotency VALUES (?,?,?,?,?,?)", (row[0], row[1], row[2], row[3], row[4], compact(row[5]) if row[5] is not None else None))
+            c.execute("UPDATE instance_key SET value=? WHERE singleton=1", (body["integrity_key"],))
             return 204, None
         return failure("not_found", 404)
 
-    def sign(self, conn, data):
-        key = bytes.fromhex(conn.execute("SELECT value FROM instance_key WHERE singleton=1").fetchone()[0])
+    def sign(self, conn, data, key_hex=None):
+        if key_hex is None:
+            key_hex = conn.execute("SELECT value FROM instance_key WHERE singleton=1").fetchone()[0]
+        key = bytes.fromhex(key_hex)
         return hmac.new(key, compact(data).encode(), hashlib.sha256).hexdigest()
 
     def validate_import(self, conn, body):
-        if not exact(body, ("format", "state", "idempotency", "integrity")) or body["format"] != "exposure-stage-1" or not isinstance(body["state"], dict) or not isinstance(body["idempotency"], list) or not isinstance(body["integrity"], str): return False
-        data = {"state": body["state"], "idempotency": body["idempotency"]}
-        if not hmac.compare_digest(body["integrity"], self.sign(conn, data)): return False
+        if (not exact(body, ("format", "state", "idempotency", "integrity_key", "integrity"))
+                or body["format"] != "exposure-stage-1" or not isinstance(body["state"], dict)
+                or not isinstance(body["idempotency"], list)
+                or not isinstance(body["integrity_key"], str)
+                or not re.fullmatch(r"[0-9a-f]{64}", body["integrity_key"])
+                or not isinstance(body["integrity"], str)):
+            return False
+        data = {"state": body["state"], "idempotency": body["idempotency"],
+                "integrity_key": body["integrity_key"]}
+        if not hmac.compare_digest(body["integrity"], self.sign(conn, data, body["integrity_key"])): return False
         state = body["state"]
         required = set(fresh_state())
         if set(state) != required or not isinstance(state["deployments"], dict) or not isinstance(state["advisories"], dict) or not is_day(state["day"]): return False
