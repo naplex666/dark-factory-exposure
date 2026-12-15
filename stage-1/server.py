@@ -88,17 +88,19 @@ def build_reset(body):
         return None
     result = fresh_state()
     tokens = set()
+    ids = set()
     for team in body["teams"]:
         if (not exact(team, ("team_id", "token")) or not is_id(team["team_id"])
                 or not isinstance(team["token"], str) or not team["token"]
-                or team["team_id"] in result["teams"] or team["token"] in tokens):
+                or team["team_id"] in ids or team["token"] in tokens):
             return None
         result["teams"][team["team_id"]] = {"token": team["token"]}
+        ids.add(team["team_id"])
         tokens.add(team["token"])
     for dep in body["deployments"]:
         if (not exact(dep, ("deployment_id", "team_id", "criticality", "windows"))
                 or not is_id(dep["deployment_id"])
-                or dep["deployment_id"] in result["deployments"]
+                or dep["deployment_id"] in ids
                 or not is_id(dep["team_id"]) or dep["team_id"] not in result["teams"]
                 or not is_int(dep["criticality"], 1, 5)):
             return None
@@ -110,6 +112,7 @@ def build_reset(body):
         result["deployments"][dep["deployment_id"]] = {
             "team_id": dep["team_id"], "criticality": dep["criticality"],
             "windows": windows, "packages": {}, "last_scan_day": None}
+        ids.add(dep["deployment_id"])
     for role in ("feed", "scanner", "ops"):
         token = body[role + "_token"]
         if not isinstance(token, str) or not token or token in tokens:
