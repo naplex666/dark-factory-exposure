@@ -344,6 +344,7 @@ class Store:
         self.idem = {}
         self.mutation_seq = 0
         self._summary_cache = None
+        self.history_floor = 0
 
     def ensure_loaded(self):
         if self.conn is not None and self.db_path == DB_PATH:
@@ -365,6 +366,7 @@ class Store:
         c.execute("CREATE TABLE IF NOT EXISTS idempotency (caller TEXT NOT NULL, key TEXT NOT NULL, path TEXT NOT NULL, request TEXT NOT NULL, status INTEGER NOT NULL, response TEXT, PRIMARY KEY(caller,key))")
         c.execute("CREATE TABLE IF NOT EXISTS instance_key (singleton INTEGER PRIMARY KEY CHECK(singleton=1), value TEXT NOT NULL)")
         c.execute("CREATE TABLE IF NOT EXISTS events (seq INTEGER PRIMARY KEY AUTOINCREMENT, payload TEXT NOT NULL)")
+        c.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
         initial = compact(fresh_state())
         c.execute("INSERT OR IGNORE INTO main_state VALUES (1,?)", (initial,))
         c.execute("INSERT OR IGNORE INTO baseline_state VALUES (1,?)", (initial,))
@@ -373,6 +375,8 @@ class Store:
         baseline_row = c.execute("SELECT value FROM baseline_state WHERE singleton=1").fetchone()
         self.baseline = json.loads(baseline_row[0]) if baseline_row else json.loads(compact(fresh_state()))
         self.instance_key = c.execute("SELECT value FROM instance_key WHERE singleton=1").fetchone()[0]
+        floor_row = c.execute("SELECT value FROM meta WHERE key='history_floor'").fetchone()
+        self.history_floor = int(floor_row[0]) if floor_row else 0
         event_rows = c.execute("SELECT payload FROM events ORDER BY seq").fetchall()
         self.rebuild_indexes()
         for (payload_str,) in event_rows:
@@ -913,6 +917,7 @@ class Service:
                     c.execute("BEGIN IMMEDIATE")
                     c.execute("UPDATE main_state SET value=? WHERE singleton=1", (compact(new_state),))
                     c.execute("UPDATE baseline_state SET value=? WHERE singleton=1", (compact(new_state),))
+                    c.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('history_floor','0')")
                     c.execute("DELETE FROM events")
                     c.execute("DELETE FROM idempotency")
                     c.execute("COMMIT")
@@ -923,6 +928,7 @@ class Service:
                     raise
                 store.state = new_state
                 store.baseline = json.loads(compact(new_state))
+                store.history_floor = 0
                 store.idem = {}
                 store.rebuild_indexes()
                 return 204, None
@@ -939,6 +945,7 @@ class Service:
                 c.execute("BEGIN IMMEDIATE")
                 c.execute("UPDATE main_state SET value=? WHERE singleton=1", (compact(new_state),))
                 c.execute("UPDATE baseline_state SET value=? WHERE singleton=1", (compact(new_state),))
+                c.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('history_floor',?)", (str(int(new_state.get("day", 0))),))
                 c.execute("DELETE FROM events")
                 c.execute("DELETE FROM idempotency")
                 if idem_rows:
@@ -952,6 +959,7 @@ class Service:
                 raise
             store.state = new_state
             store.baseline = json.loads(compact(new_state))
+            store.history_floor = int(new_state.get("day", 0))
             store.idem = new_idem
             store.instance_key = body["integrity_key"]
             store.rebuild_indexes()
@@ -1006,7 +1014,7 @@ class Service:
                 if raw is None or not re.fullmatch(r"0|[1-9][0-9]*", raw):
                     return 422, {"error":{"code":"validation_failed","message":"validation failed"}}, None
                 as_of = int(raw)
-                if as_of > state["day"]:
+                if as_of > state["day"] or as_of < store.history_floor:
                     return 422, {"error":{"code":"validation_failed","message":"validation failed"}}, None
             return 200, {"deployment": self.public_deployment_at(path_id, as_of)}, None
         if action == "read_advisory":
@@ -1023,7 +1031,7 @@ class Service:
                 if not re.fullmatch(r"0|[1-9][0-9]*", raw):
                     return 422, {"error":{"code":"validation_failed","message":"validation failed"}}, None
                 as_of = int(raw)
-                if as_of > state["day"]:
+                if as_of > state["day"] or as_of < store.history_floor:
                     return 422, {"error":{"code":"validation_failed","message":"validation failed"}}, None
             return 200, self.summary(as_of), None
         day = body["day"]
@@ -1328,7 +1336,7 @@ class Service:
             if not re.fullmatch(r"0|[1-9][0-9]*", raw):
                 return failure("validation_failed", 422)
             as_of = int(raw)
-            if as_of > state["day"]:
+            if as_of > state["day"] or as_of < store.history_floor:
                 return failure("validation_failed", 422)
         if dep_filter is not None:
             if not is_id(dep_filter) or dep_filter not in state["deployments"]:
