@@ -18,7 +18,6 @@ VERSION_RE = re.compile(r"(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9
 PACKAGE_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,63}\Z")
 ID_RE = re.compile(r"[A-Za-z0-9_.:-]{1,64}\Z")
 HEX64_RE = re.compile(r"[0-9a-f]{64}\Z")
-_MISSING = object()
 ECOSYSTEMS = ("plain", "wren", "heron", "crane")
 LONGEST_VERSION = 64
 
@@ -1173,87 +1172,66 @@ class Service:
         deployments = state["deployments"]
         advisories = state["advisories"]
         day_mod = day % 7
-        freezes = state.get("freezes", {})
-        yanks = state.get("yanks", {})
-        upgrade_cache = {}
+        closing_cache = {}
         candidates = []
         for exp_id in state["active"].values():
             item = exposures[exp_id]
             dep_id = item["deployment_id"]
             dep = deployments[dep_id]
-            # Check freeze: skip if deployment is frozen on this day
-            if any(f <= day <= u for f, u in freezes.get(dep_id, [])):
+            if store.is_frozen(dep_id, day) or day_mod not in dep["windows"]:
                 continue
-            if day_mod not in dep["windows"]:
-                continue
-            advisory0 = advisories[item["advisory_id"]]
-            eco = item["ecosystem"] if "ecosystem" in item else advisory0["ecosystem"]
+            advisory_id = item["advisory_id"]
+            advisory = advisories[advisory_id]
+            eco = item["ecosystem"] if "ecosystem" in item else advisory["ecosystem"]
             key = pkg_key(eco, item["package"])
             current_tuple = store.dep_pkg_tuples[dep_id].get(key)
             if current_tuple is None:
                 continue
-            advisory_id = item["advisory_id"]
-            cache_key = (advisory_id, current_tuple)
-            version = upgrade_cache.get(cache_key, _MISSING)
-            if version is _MISSING:
-                version = None
-                rels = store.sorted_releases.get(key)
-                if rels:
-                    adv_ranges = store.advisory_ranges[advisory_id]
-                    idx = bisect.bisect_right(rels, current_tuple, key=lambda entry: entry[0])
-                    for i in range(idx, len(rels)):
-                        vt, vs, rday = rels[i]
-                        # Skip yanked versions
-                        if key in yanks and vs in yanks[key]:
-                            continue
-                        if rday <= day and not in_ranges_tuples(vt, adv_ranges):
-                            version = vs
-                            break
-                upgrade_cache[cache_key] = version
-            if version is None:
+            cache_key = (advisory_id, key, current_tuple)
+            versions = closing_cache.get(cache_key)
+            if versions is None:
+                versions = []
+                adv_ranges = store.advisory_ranges[advisory_id]
+                yanked = store.yanked_orders.get(key, ())
+                releases = store.sorted_releases.get(key, [])
+                idx = bisect.bisect_right(releases, current_tuple, key=lambda entry: entry[0])
+                for vt, vs, rday in releases[idx:]:
+                    if vt in yanked or rday > day:
+                        continue
+                    if not in_ranges_tuples(vt, adv_ranges):
+                        versions.append((vt, vs))
+                closing_cache[cache_key] = versions
+            if not versions:
                 continue
-            advisory = advisories[advisory_id]
             late = day > item["fix_by"]
             exploited = advisory["exploited_day"] is not None and advisory["exploited_day"] <= day
             weight = dep["criticality"] * advisory["severity"] * (10 if exploited else 1) * (5 if late else 1)
-            candidates.append((-weight, dep_id, advisory_id, key, version))
-        candidates.sort()
+            candidates.append((-weight, dep_id, advisory_id, key, versions))
+        candidates.sort(key=lambda entry: (entry[0], entry[1], entry[2]))
         upgrades = []
-        selected_groups = set()  # slot-group keys already selected (non-plain)
-        dep_upgraded = set()  # dep_ids that already received an upgrade
-        for _, dep_id, _adv_id, key, version in candidates:
+        groups = set()
+        plain_slots = 0
+        upgraded = set()
+        for _, dep_id, _advisory_id, key, versions in candidates:
+            if (dep_id, key) in upgraded:
+                continue
             eco = pkg_eco(key)
             pkg = pkg_name(key)
-            if eco == "plain":
-                # Plain: each deployment gets its own slot
-                if len(upgrades) >= slots:
-                    break
-                if dep_id in dep_upgraded:
-                    continue
-                # Skip yanked versions
-                if key in yanks and version in yanks[key]:
+            for vt, vs in versions:
+                cost = 1 if eco == "plain" else (0 if (eco, pkg, vt) in groups else 1)
+                if plain_slots + len(groups) + cost > slots:
                     continue
                 upgrades.append({"deployment_id": dep_id, "ecosystem": eco,
-                                 "package": pkg, "version": version})
-                dep_upgraded.add(dep_id)
-            else:
-                # Non-plain: group by (ecosystem, package, version_order)
-                group_key = (eco, pkg, version_order(eco, version))
-                if group_key not in selected_groups:
-                    # New version group - costs 1 slot
-                    if len(selected_groups) >= slots:
-                        break  # No more slots available
-                    selected_groups.add(group_key)
-                # Still add the upgrade entry for this deployment (if not already added)
-                if dep_id in dep_upgraded:
-                    continue
-                # Skip yanked versions
-                if key in yanks and version in yanks[key]:
-                    continue
-                upgrades.append({"deployment_id": dep_id, "ecosystem": eco,
-                                 "package": pkg, "version": version})
-                dep_upgraded.add(dep_id)
+                                 "package": pkg, "version": vs})
+                upgraded.add((dep_id, key))
+                if eco == "plain":
+                    plain_slots += 1
+                else:
+                    groups.add((eco, pkg, vt))
+                break
         return {"day": day, "slots": slots, "upgrades": upgrades}
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     wbufsize = -1
