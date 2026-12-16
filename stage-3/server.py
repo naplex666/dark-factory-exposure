@@ -1109,6 +1109,57 @@ class Service:
                                 "day": body["day"]}}, {
             "op": "token", "target": target, "token": new_token, "day": body["day"]}
 
+    def via_for_deployment(self, dep_id):
+        store = self.store
+        dep = store.state["deployments"][dep_id]
+        running = dep["packages"]  # key -> version_str
+        # build requirement edges: key -> list of required keys that are running
+        edges = {}
+        required_by_other = set()
+        for key, ver in running.items():
+            eco = pkg_eco(key)
+            try:
+                vt = version_order(eco, ver)
+            except (ValueError, TypeError):
+                edges[key] = []
+                continue
+            reqs = None
+            for entry in store.state["releases"].get(key, []):
+                try:
+                    if version_order(eco, entry["version"]) == vt:
+                        reqs = entry.get("requires", [])
+                        break
+                except (ValueError, TypeError):
+                    continue
+            if reqs is None:
+                reqs = []
+            targets = []
+            for req in reqs:
+                target = pkg_key(eco, req["package"])
+                if target in running:
+                    targets.append(target)
+            edges[key] = targets
+            for t in targets:
+                required_by_other.add(t)
+        # top-level: running packages not required by any other running package
+        top_levels = [k for k in running.keys() if k not in required_by_other]
+        # BFS/DFS from each top-level to mark reachable packages
+        reaches = {k: set() for k in running.keys()}
+        for tl in top_levels:
+            tl_name = pkg_name(tl)
+            seen = set()
+            stack = [tl]
+            while stack:
+                cur = stack.pop()
+                if cur in seen:
+                    continue
+                seen.add(cur)
+                reaches.setdefault(cur, set()).add(tl_name)
+                for nxt in edges.get(cur, []):
+                    if nxt not in seen:
+                        stack.append(nxt)
+        return {key: sorted(reaches.get(key, set())) for key in running.keys()}
+
     def list_exposures(self, query, role, caller):
         store = self.store
         state = store.state
@@ -1153,6 +1204,7 @@ class Service:
             active_dep = store.active_by_dep.get(dep_id)
             if not active_dep:
                 continue
+            via_map = None
             for advisory_id in sorted(active_dep):
                 if after_dep is not None:
                     if dep_id == after_dep and advisory_id <= after_adv:
@@ -1165,10 +1217,13 @@ class Service:
                 if len(rows) == limit:
                     has_more = True
                     break
+                if via_map is None:
+                    via_map = self.via_for_deployment(dep_id)
+                key = pkg_key(eco, item["package"])
                 rows.append({
                     "deployment_id": dep_id, "advisory_id": advisory_id,
                     "ecosystem": eco, "package": item["package"],
-                    "version": item["version"],
+                    "version": item["version"], "via": via_map.get(key, []),
                     "opened_day": item["opened_day"], "fix_by": item["fix_by"],
                     "exploited": advisory["exploited_day"] is not None,
                     "overdue": cur_day > item["fix_by"]})
