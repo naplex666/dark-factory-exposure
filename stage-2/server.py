@@ -884,37 +884,39 @@ class Service:
             return 200, self.summary(), None
         if action == "dashboard":
             if body is None:
-                # GET request: return the HTML page (no auth required)
+                # GET request: return the HTML page (no auth required per spec)
                 html = """<!DOCTYPE html>
 <html><head><meta charset="utf-8"><title>Dashboard</title></head>
 <body><h1>Dashboard</h1>
-<label for="dashboard-token">Token:</label>
-<input type="text" id="dashboard-token" placeholder="ops-token">
-<button id="dashboard-open">Open</button>
-<div id="dashboard-error" style="display:none; color:red;">Invalid token</div>
+<input type="text" data-testid="dashboard-token" placeholder="ops-token" style="display:none;">
+<button data-testid="dashboard-open">Open</button>
+<div id="dashboard-error" style="display:none; color:red;" data-testid="dashboard-error">Invalid token</div>
 
 <div id="summary-section" style="margin-top:20px; display:none;">
-    <div>summary-day: <span id="summary-day">0</span></div>
-    <div>summary-open_exposures: <span id="summary-open_exposures">0</span></div>
-    <div>summary-overdue: <span id="summary-overdue">0</span></div>
-    <div>summary-exploited_open: <span id="summary-exploited_open">0</span></div>
-    <div>summary-risk: <span id="summary-risk">0</span></div>
+    <div>summary-day: <span data-testid="summary-day">0</span></div>
+    <div>summary-open-exposures: <span data-testid="summary-open-exposures">0</span></div>
+    <div>summary-overdue: <span data-testid="summary-overdue">0</span></div>
+    <div>summary-exploited-open: <span data-testid="summary-exploited-open">0</span></div>
+    <div>summary-risk: <span data-testid="summary-risk">0</span></div>
 </div>
 
-<div id="exposures-section" style="margin-top:20px; display:none;">
-    <label for="exposures-ecosystem">Ecosystem:</label>
-    <select id="exposures-ecosystem">
+<div id="exposures" style="margin-top:20px; display:none;">
+    <label>Ecosystem:</label>
+    <select>
+        <option value=""> </option>
         <option value="plain">plain</option>
         <option value="wren">wren</option>
         <option value="heron">heron</option>
         <option value="crane">crane</option>
     </select>
-    <div id="exposures-list"></div>
+    <div data-testid="exposures"></div>
 </div>
 
+<div data-testid="dashboard-refresh">Refresh</div>
+
 <script>
-    document.getElementById("dashboard-open").addEventListener("click", async () => {
-        const token = document.getElementById("dashboard-token").value;
+    document.querySelector('[data-testid="dashboard-open"]').addEventListener("click", async () => {
+        const token = document.querySelector('[data-testid="dashboard-token"]').value;
         const response = await fetch("/dashboard", {
             method: "POST",
             headers: { "Authorization": "Bearer " + token },
@@ -923,19 +925,37 @@ class Service:
         const data = await response.json();
         if (data.error) {
             document.getElementById("dashboard-error").style.display = "block";
-            document.getElementById("summary-section").style.display = "none";
-            document.getElementById("exposures-section").style.display = "none";
+            document.querySelector('[data-testid="summary-day"]').parentElement.style.display = "none";
+            document.querySelector('[data-testid="summary-open-exposures"]').parentElement.style.display = "none";
+            document.querySelector('[data-testid="summary-overdue"]').parentElement.style.display = "none";
+            document.querySelector('[data-testid="summary-exploited-open"]').parentElement.style.display = "none";
+            document.querySelector('[data-testid="summary-risk"]').parentElement.style.display = "none";
+            document.querySelector('[data-testid="exposures"]').innerHTML = "";
         } else {
             document.getElementById("dashboard-error").style.display = "none";
-            document.getElementById("summary-section").style.display = "block";
-            document.getElementById("exposures-section").style.display = "block";
-            const rows = document.getElementById("exposures-list");
-            rows.innerHTML = "";
+            document.querySelector('[data-testid="summary-day"]').parentElement.style.display = "block";
+            document.querySelector('[data-testid="summary-open-exposures"]').parentElement.style.display = "block";
+            document.querySelector('[data-testid="summary-overdue"]').parentElement.style.display = "block";
+            document.querySelector('[data-testid="summary-exploited-open"]').parentElement.style.display = "block";
+            document.querySelector('[data-testid="summary-risk"]').parentElement.style.display = "block";
+            document.querySelector('[data-testid="exposures"]').innerHTML = "";
             data.exposures.forEach(exp => {
                 const row = document.createElement("div");
-                row.className = "exposure-row";
-                row.innerText = exp.package;
-                rows.appendChild(row);
+                row.setAttribute("data-testid", `exposure-${exp.deployment_id}/${exp.advisory_id}-package`);
+                const versionCell = document.createElement("span");
+                versionCell.setAttribute("data-testid", `exposure-${exp.deployment_id}/${exp.advisory_id}-version`);
+                versionCell.innerText = exp.version;
+                const dueCell = document.createElement("span");
+                dueCell.setAttribute("data-testid", `exposure-${exp.deployment_id}/${exp.advisory_id}-due`);
+                dueCell.innerText = exp.due || "?";
+                const stateCell = document.createElement("span");
+                stateCell.setAttribute("data-testid", `exposure-${exp.deployment_id}/${exp.advisory_id}-state`);
+                stateCell.innerText = exp.state || "open";
+                row.appendChild(versionCell);
+                row.appendChild(dueCell);
+                row.appendChild(stateCell);
+                row.appendChild(document.createTextNode(" " + exp.package));
+                document.querySelector('[data-testid="exposures"]').appendChild(row);
             });
         }
     });
