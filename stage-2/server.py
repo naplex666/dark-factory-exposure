@@ -27,7 +27,7 @@ def fresh_state():
     return {"teams": {}, "deployments": {}, "tokens": {}, "retired": [],
             "feed": None, "scanner": None, "ops": None, "releases": {},
             "advisories": {}, "scans": {}, "changes": {}, "exposures": {},
-            "active": {}, "plans": {}, "day": 0}
+            "active": {}, "plans": {}, "yanks": {}, "freezes": {}, "day": 0}
 
 
 def compact(value):
@@ -283,6 +283,20 @@ def check_body(action, path, body):
                 seen.add(key)
         except (ValueError, TypeError): return False
         return True
+    if action == "yank":
+        if (not exact(body, ("package", "version", "day"), ("ecosystem",))
+                or not is_package(body["package"]) or not is_day(body["day"])): return False
+        try:
+            eco = parse_ecosystem(body.get("ecosystem"))
+            version_order(eco, body["version"])
+        except (ValueError, TypeError): return False
+        return True
+    if action == "freeze":
+        if (not exact(body, ("deployment_id", "from", "until", "day"))
+                or not is_id(body["deployment_id"]) or not is_day(body["day"])
+                or not is_day(body["from"]) or not is_day(body["until"])
+                or body["from"] < body["day"] or body["until"] < body["from"]): return False
+        return True
     if action == "change":
         if not exact(body, ("day",), ("criticality", "windows")) or not is_day(body.get("day")) or not ("criticality" in body or "windows" in body): return False
         if "criticality" in body and not is_int(body["criticality"], 1, 5): return False
@@ -368,6 +382,8 @@ class Store:
         for adv in state["advisories"].values():
             if "ecosystem" not in adv:
                 adv["ecosystem"] = "plain"
+        state.setdefault("yanks", {})
+        state.setdefault("freezes", {})
         self.sorted_dep_ids = sorted(state["deployments"])
         self.team_deps = {}
         self.dep_pkg_tuples = {}
@@ -403,6 +419,16 @@ class Store:
             self.advisories_by_pkg.setdefault(key, []).append(adv_id)
             self.advisory_ranges[adv_id] = parse_ranges(adv["ranges"], adv["ecosystem"])
 
+        self.yanked_orders = {}
+        for key, vtexts in state.get("yanks", {}).items():
+            orders = set()
+            for v in vtexts:
+                orders.add(version_order(pkg_eco(key), v))
+            self.yanked_orders[key] = orders
+        self.freeze_windows = {}
+        for dep_id, spans in state.get("freezes", {}).items():
+            self.freeze_windows[dep_id] = [(f, u) for f, u in spans]
+
         self.pair_counts = {}
         for exp_id, exp in state["exposures"].items():
             pair = exp["deployment_id"] + "/" + exp["advisory_id"]
@@ -414,6 +440,20 @@ class Store:
         self.owner_token = {owner: tok for tok, owner in state["tokens"].items()}
         self.mutation_seq += 1
         self._summary_cache = None
+
+    def is_frozen(self, dep_id, day):
+        return any(f <= day <= u for f, u in self.freeze_windows.get(dep_id, ()))
+
+    def apply_yank(self, key, version, day):
+        eco = pkg_eco(key)
+        self.yanked_orders.setdefault(key, set()).add(version_order(eco, version))
+        vlist = self.state["yanks"].setdefault(key, [])
+        if version not in vlist:
+            vlist.append(version)
+
+    def apply_freeze(self, dep_id, from_day, until_day):
+        self.state["freezes"].setdefault(dep_id, []).append([from_day, until_day])
+        self.freeze_windows.setdefault(dep_id, []).append((from_day, until_day))
 
     def open_exposure(self, dep_id, advisory_id, version, day):
         state = self.state
@@ -658,15 +698,17 @@ class Service:
         if method == "GET" and len(parts) == 3 and parts[1] == "deployments": return "read_deployment", parts[2]
         if method == "POST" and path == "/tokens": return "token", None
         if method == "POST" and path == "/plans": return "plan", None
+        if method == "POST" and path == "/yanks": return "yank", None
+        if method == "POST" and path == "/freezes": return "freeze", None
         if method == "GET" and path == "/exposures": return "read_exposures", None
         if method == "GET" and path == "/summary": return "read_summary", None
         return None
 
     def allowed(self, role, action):
-        if role == "feed": return action in {"release", "advisory", "exploited"}
+        if role == "feed": return action in {"release", "advisory", "exploited", "yank"}
         if role == "scanner": return action == "scan"
-        if role == "ops": return action in {"read_advisory", "read_deployment", "read_exposures", "read_summary", "change", "token", "plan"}
-        if role == "team": return action in {"read_deployment", "read_exposures"}
+        if role == "ops": return action in {"read_advisory", "read_deployment", "read_exposures", "read_summary", "change", "token", "plan", "freeze"}
+        if role == "team": return action in {"read_deployment", "read_exposures", "freeze"}
         return False
 
     def path_state_error(self, state, role, caller, action, path_id):
@@ -841,6 +883,14 @@ class Service:
             plan = self.make_plan(day, body["slots"])
             state["plans"][plan_id] = plan
             return 201, {"plan": plan}, {"op": "plan", "plan": plan}
+        if action == "yank":
+            eco = parse_ecosystem(body.get("ecosystem"))
+            key = pkg_key(eco, body["package"])
+            store.apply_yank(key, body["version"], body["day"])
+            return 200, {"yanked": True}, None
+        if action == "freeze":
+            store.apply_freeze(body["deployment_id"], body["from"], body["until"])
+            return 201, {"freeze": body}, None
         st, pl = failure("not_found", 404)
         return st, pl, None
 
@@ -966,12 +1016,17 @@ class Service:
         deployments = state["deployments"]
         advisories = state["advisories"]
         day_mod = day % 7
+        freezes = state.get("freezes", {})
+        yanks = state.get("yanks", {})
         upgrade_cache = {}
         candidates = []
         for exp_id in state["active"].values():
             item = exposures[exp_id]
             dep_id = item["deployment_id"]
             dep = deployments[dep_id]
+            # Check freeze: skip if deployment is frozen on this day
+            if any(f <= day <= u for f, u in freezes.get(dep_id, [])):
+                continue
             if day_mod not in dep["windows"]:
                 continue
             advisory0 = advisories[item["advisory_id"]]
@@ -991,6 +1046,9 @@ class Service:
                     idx = bisect.bisect_right(rels, current_tuple, key=lambda entry: entry[0])
                     for i in range(idx, len(rels)):
                         vt, vs, rday = rels[i]
+                        # Skip yanked versions
+                        if key in yanks and vs in yanks[key]:
+                            continue
                         if rday <= day and not in_ranges_tuples(vt, adv_ranges):
                             version = vs
                             break
@@ -1004,18 +1062,41 @@ class Service:
             candidates.append((-weight, dep_id, advisory_id, key, version))
         candidates.sort()
         upgrades = []
-        selected = set()
+        selected_groups = set()  # slot-group keys already selected (non-plain)
+        dep_upgraded = set()  # dep_ids that already received an upgrade
         for _, dep_id, _adv_id, key, version in candidates:
-            if len(upgrades) >= slots:
-                break
-            if (dep_id, key) in selected:
-                continue
-            upgrades.append({"deployment_id": dep_id, "ecosystem": pkg_eco(key),
-                             "package": pkg_name(key), "version": version})
-            selected.add((dep_id, key))
+            eco = pkg_eco(key)
+            pkg = pkg_name(key)
+            if eco == "plain":
+                # Plain: each deployment gets its own slot
+                if len(upgrades) >= slots:
+                    break
+                if dep_id in dep_upgraded:
+                    continue
+                # Skip yanked versions
+                if key in yanks and version in yanks[key]:
+                    continue
+                upgrades.append({"deployment_id": dep_id, "ecosystem": eco,
+                                 "package": pkg, "version": version})
+                dep_upgraded.add(dep_id)
+            else:
+                # Non-plain: group by (ecosystem, package, version_order)
+                group_key = (eco, pkg, version_order(eco, version))
+                if group_key not in selected_groups:
+                    # New version group - costs 1 slot
+                    if len(selected_groups) >= slots:
+                        break  # No more slots available
+                    selected_groups.add(group_key)
+                # Still add the upgrade entry for this deployment (if not already added)
+                if dep_id in dep_upgraded:
+                    continue
+                # Skip yanked versions
+                if key in yanks and version in yanks[key]:
+                    continue
+                upgrades.append({"deployment_id": dep_id, "ecosystem": eco,
+                                 "package": pkg, "version": version})
+                dep_upgraded.add(dep_id)
         return {"day": day, "slots": slots, "upgrades": upgrades}
-
-
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     wbufsize = -1
@@ -1059,7 +1140,9 @@ class Handler(BaseHTTPRequestHandler):
                 self.headers, raw)
             self.respond(status, payload)
         except (BrokenPipeError, ConnectionResetError): pass
-        except Exception:
+        except Exception as e:
+            import sys
+            print(f"EXCEPTION in process_request: {type(e).__name__}: {e}", file=sys.stderr)
             try: self.respond(500, {"error": {"code": "internal_error", "message": "internal error"}})
             except (BrokenPipeError, ConnectionResetError): pass
 
