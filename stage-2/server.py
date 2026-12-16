@@ -605,6 +605,140 @@ class Store:
 STORE = Store()
 
 
+DASHBOARD_HTML = """<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>Exposure dashboard</title>
+<style>
+body { font-family: sans-serif; margin: 2rem; }
+.row { border-top: 1px solid #ddd; padding: .25rem 0; }
+.row span { margin-right: 1rem; }
+#dashboard-error { color: #b00020; font-weight: bold; }
+</style></head>
+<body>
+<h1>Exposure dashboard</h1>
+<label>Ops token: <input type="text" data-testid="dashboard-token" placeholder="ops-token"></label>
+<button data-testid="dashboard-open">Open</button>
+<button data-testid="dashboard-refresh">Refresh</button>
+<div id="dashboard-error" data-testid="dashboard-error" role="alert" hidden></div>
+
+<section id="summary-section" hidden>
+<h2>Summary</h2>
+<div>Day: <span data-testid="summary-day"></span></div>
+<div>Open exposures: <span data-testid="summary-open-exposures"></span></div>
+<div>Overdue: <span data-testid="summary-overdue"></span></div>
+<div>Exploited open: <span data-testid="summary-exploited-open"></span></div>
+<div>Risk: <span data-testid="summary-risk"></span></div>
+</section>
+
+<section id="exposures-section" hidden>
+<h2>Exposures</h2>
+<label>Ecosystem:
+<select data-testid="exposures-ecosystem">
+<option value=""></option>
+<option value="plain">plain</option>
+<option value="wren">wren</option>
+<option value="heron">heron</option>
+<option value="crane">crane</option>
+</select>
+</label>
+<div data-testid="exposures"></div>
+</section>
+
+<script>
+(() => {
+  const byTestId = (id) => document.querySelector('[data-testid="' + id + '"]');
+  const summarySection = document.getElementById("summary-section");
+  const exposuresSection = document.getElementById("exposures-section");
+  let opened = false;
+
+  function showError(message) {
+    opened = false;
+    const error = byTestId("dashboard-error");
+    error.textContent = message;
+    error.hidden = false;
+    summarySection.hidden = true;
+    exposuresSection.hidden = true;
+  }
+
+  function fillSummary(summary) {
+    const fields = [
+      ["day", summary.day],
+      ["open-exposures", summary.open_exposures],
+      ["overdue", summary.overdue],
+      ["exploited-open", summary.exploited_open],
+      ["risk", summary.risk],
+    ];
+    for (const [name, value] of fields) {
+      byTestId("summary-" + name).textContent = String(value);
+    }
+  }
+
+  function addCell(row, testId, text) {
+    const cell = document.createElement("span");
+    cell.setAttribute("data-testid", testId);
+    cell.textContent = text;
+    row.appendChild(cell);
+  }
+
+  function fillExposures(rows) {
+    const container = byTestId("exposures");
+    container.textContent = "";
+    for (const exposure of rows) {
+      const base = "exposure-" + exposure.deployment_id + "/" + exposure.advisory_id;
+      const row = document.createElement("div");
+      row.className = "row";
+      row.setAttribute("data-testid", base);
+      addCell(row, base + "-package", exposure.ecosystem + " " + exposure.package);
+      addCell(row, base + "-version", exposure.version);
+      addCell(row, base + "-due", String(exposure.fix_by));
+      addCell(row, base + "-state",
+              exposure.exploited ? "exploited" : exposure.overdue ? "overdue" : "open");
+      container.appendChild(row);
+    }
+  }
+
+  async function readFleet() {
+    const token = byTestId("dashboard-token").value;
+    const ecosystem = byTestId("exposures-ecosystem").value;
+    const headers = {"Authorization": "Bearer " + token};
+    let query = "/exposures?limit=50";
+    if (ecosystem) query += "&ecosystem=" + encodeURIComponent(ecosystem);
+    try {
+      const [summaryResponse, exposuresResponse] = await Promise.all([
+        fetch("/summary", {headers}),
+        fetch(query, {headers}),
+      ]);
+      if (summaryResponse.status === 401 || exposuresResponse.status === 401) {
+        showError("Invalid ops token");
+        return;
+      }
+      if (!summaryResponse.ok || !exposuresResponse.ok) {
+        showError("Request failed (" + summaryResponse.status + "/" + exposuresResponse.status + ")");
+        return;
+      }
+      const summary = await summaryResponse.json();
+      const exposures = await exposuresResponse.json();
+      fillSummary(summary);
+      fillExposures(exposures.exposures);
+      byTestId("dashboard-error").hidden = true;
+      summarySection.hidden = false;
+      exposuresSection.hidden = false;
+      opened = true;
+    } catch (error) {
+      showError("Could not reach the service");
+    }
+  }
+
+  byTestId("dashboard-open").addEventListener("click", readFleet);
+  byTestId("dashboard-refresh").addEventListener("click", readFleet);
+  byTestId("exposures-ecosystem").addEventListener("change", () => {
+    if (opened) readFleet();
+  });
+})();
+</script>
+</body></html>
+"""
+
+
 class Service:
     def __init__(self, store):
         self.store = store
@@ -617,60 +751,9 @@ class Service:
             store.ensure_loaded()
             if path.startswith("/_test/"):
                 return self.test_route(method, path, raw_body)
-            # Dashboard GET: return HTML page without auth check
+            # Dashboard GET: return the operations page without auth check
             if path == "/dashboard" and method == "GET":
-                dashboard_html = '<!DOCTYPE html>' + \
-                    '<html><head><meta charset="utf-8"><title>Dashboard</title></head>' + \
-                    '<body><h1>Dashboard</h1>' + \
-                    '<label for="dashboard-token">Token:</label>' + \
-                    '<input type="text" id="dashboard-token" placeholder="ops-token">' + \
-                    '<button id="dashboard-open">Open</button>' + \
-                    '<div id="dashboard-error" style="display:none; color:red;">Invalid token</div>' + \
-                    '<div id="summary-section" style="margin-top:20px; display:none;">' + \
-                    '<div>summary-day: <span id="summary-day">0</span></div>' + \
-                    '<div>summary-open_exposures: <span id="summary-open_exposures">0</span></div>' + \
-                    '<div>summary-overdue: <span id="summary-overdue">0</span></div>' + \
-                    '<div>summary-exploited_open: <span id="summary-exploited_open">0</span></div>' + \
-                    '<div>summary-risk: <span id="summary-risk">0</span></div>' + \
-                    '</div>' + \
-                    '<div id="exposures-section" style="margin-top:20px; display:none;">' + \
-                    '<label for="exposures-ecosystem">Ecosystem:</label>' + \
-                    '<select id="exposures-ecosystem">' + \
-                    '<option value="plain">plain</option>' + \
-                    '<option value="wren">wren</option>' + \
-                    '<option value="heron">heron</option>' + \
-                    '<option value="crane">crane</option>' + \
-                    '</select>' + \
-                    '<div id="exposures-list"></div>' + \
-                    '<script>' + \
-                    'document.getElementById("dashboard-open").addEventListener("click", async () => {' + \
-                    'const token = document.getElementById("dashboard-token").value;' + \
-                    'const response = await fetch("/dashboard", {' + \
-                    'method: "POST",' + \
-                    'headers: { "Authorization": "Bearer " + token },' + \
-                    'body: JSON.stringify({ day: 0 })' + \
-                    '});' + \
-                    'const data = await response.json();' + \
-                    'if (data.error) {' + \
-                    'document.getElementById("dashboard-error").style.display = "block";' + \
-                    'document.getElementById("summary-section").style.display = "none";' + \
-                    'document.getElementById("exposures-section").style.display = "none";' + \
-                    '} else {' + \
-                    'document.getElementById("dashboard-error").style.display = "none";' + \
-                    'document.getElementById("summary-section").style.display = "block";' + \
-                    'document.getElementById("exposures-section").style.display = "block";' + \
-                    'const rows = document.getElementById("exposures-list");' + \
-                    'rows.innerHTML = "";' + \
-                    'data.exposures.forEach(exp => {' + \
-                    'const row = document.createElement("div");' + \
-                    'row.className = "exposure-row";' + \
-                    'row.innerText = exp.package;' + \
-                    'rows.appendChild(row);' + \
-                    '});' + \
-                    '});' + \
-                    '</script>' + \
-                    '</body></html>'
-                return 200, dashboard_html, None
+                return 200, DASHBOARD_HTML.encode()
             state = store.state
             token_header = headers.get("Authorization", "")
             token = token_header[7:] if token_header.startswith("Bearer ") else ""
@@ -756,13 +839,12 @@ class Service:
         if method == "POST" and path == "/freezes": return "freeze", None
         if method == "GET" and path == "/exposures": return "read_exposures", None
         if method == "GET" and path == "/summary": return "read_summary", None
-        if method == "GET" and path == "/dashboard": return "dashboard", None
         return None
 
     def allowed(self, role, action):
         if role == "feed": return action in {"release", "advisory", "exploited", "yank"}
         if role == "scanner": return action == "scan"
-        if role == "ops": return action in {"read_advisory", "read_deployment", "read_exposures", "read_summary", "change", "token", "plan", "freeze", "dashboard"}
+        if role == "ops": return action in {"read_advisory", "read_deployment", "read_exposures", "read_summary", "change", "token", "plan", "freeze"}
         if role == "team": return action in {"read_deployment", "read_exposures", "freeze"}
         return False
 
@@ -882,105 +964,6 @@ class Service:
             return st, pl, None
         if action == "read_summary":
             return 200, self.summary(), None
-        if action == "dashboard":
-            if body is None:
-                # GET request: return the HTML page (no auth required per spec)
-                html = """<!DOCTYPE html>
-<html><head><meta charset="utf-8"><title>Dashboard</title></head>
-<body><h1>Dashboard</h1>
-<input type="text" data-testid="dashboard-token" placeholder="ops-token" style="display:none;">
-<button data-testid="dashboard-open">Open</button>
-<div id="dashboard-error" style="display:none; color:red;" data-testid="dashboard-error">Invalid token</div>
-
-<div id="summary-section" style="margin-top:20px; display:none;">
-    <div>summary-day: <span data-testid="summary-day">0</span></div>
-    <div>summary-open-exposures: <span data-testid="summary-open-exposures">0</span></div>
-    <div>summary-overdue: <span data-testid="summary-overdue">0</span></div>
-    <div>summary-exploited-open: <span data-testid="summary-exploited-open">0</span></div>
-    <div>summary-risk: <span data-testid="summary-risk">0</span></div>
-</div>
-
-<div id="exposures" style="margin-top:20px; display:none;">
-    <label>Ecosystem:</label>
-    <select>
-        <option value=""> </option>
-        <option value="plain">plain</option>
-        <option value="wren">wren</option>
-        <option value="heron">heron</option>
-        <option value="crane">crane</option>
-    </select>
-    <div data-testid="exposures"></div>
-</div>
-
-<div data-testid="dashboard-refresh">Refresh</div>
-
-<script>
-    document.querySelector('[data-testid="dashboard-open"]').addEventListener("click", async () => {
-        const token = document.querySelector('[data-testid="dashboard-token"]').value;
-        const response = await fetch("/dashboard", {
-            method: "POST",
-            headers: { "Authorization": "Bearer " + token },
-            body: JSON.stringify({ day: 0 })
-        });
-        const data = await response.json();
-        if (data.error) {
-            document.getElementById("dashboard-error").style.display = "block";
-            document.querySelector('[data-testid="summary-day"]').parentElement.style.display = "none";
-            document.querySelector('[data-testid="summary-open-exposures"]').parentElement.style.display = "none";
-            document.querySelector('[data-testid="summary-overdue"]').parentElement.style.display = "none";
-            document.querySelector('[data-testid="summary-exploited-open"]').parentElement.style.display = "none";
-            document.querySelector('[data-testid="summary-risk"]').parentElement.style.display = "none";
-            document.querySelector('[data-testid="exposures"]').innerHTML = "";
-        } else {
-            document.getElementById("dashboard-error").style.display = "none";
-            document.querySelector('[data-testid="summary-day"]').parentElement.style.display = "block";
-            document.querySelector('[data-testid="summary-open-exposures"]').parentElement.style.display = "block";
-            document.querySelector('[data-testid="summary-overdue"]').parentElement.style.display = "block";
-            document.querySelector('[data-testid="summary-exploited-open"]').parentElement.style.display = "block";
-            document.querySelector('[data-testid="summary-risk"]').parentElement.style.display = "block";
-            document.querySelector('[data-testid="exposures"]').innerHTML = "";
-            data.exposures.forEach(exp => {
-                const row = document.createElement("div");
-                row.setAttribute("data-testid", `exposure-${exp.deployment_id}/${exp.advisory_id}-package`);
-                const versionCell = document.createElement("span");
-                versionCell.setAttribute("data-testid", `exposure-${exp.deployment_id}/${exp.advisory_id}-version`);
-                versionCell.innerText = exp.version;
-                const dueCell = document.createElement("span");
-                dueCell.setAttribute("data-testid", `exposure-${exp.deployment_id}/${exp.advisory_id}-due`);
-                dueCell.innerText = exp.due || "?";
-                const stateCell = document.createElement("span");
-                stateCell.setAttribute("data-testid", `exposure-${exp.deployment_id}/${exp.advisory_id}-state`);
-                stateCell.innerText = exp.state || "open";
-                row.appendChild(versionCell);
-                row.appendChild(dueCell);
-                row.appendChild(stateCell);
-                row.appendChild(document.createTextNode(" " + exp.package));
-                document.querySelector('[data-testid="exposures"]').appendChild(row);
-            });
-        }
-    });
-</script>
-</body></html>"""
-                return 200, html, None
-            else:
-                # POST request: validate token and return dashboard data
-                token_header = headers.get("Authorization", "")
-                token = token_header[7:] if token_header.startswith("Bearer ") else ""
-                caller = state["tokens"].get(token)
-                if caller is None:
-                    return 401, {"error": "unauthenticated"}, None
-                # Return dashboard data
-                summary = self.summary()
-                exposures = []
-                for exp_id in state["active"].values():
-                    item = state["exposures"][exp_id]
-                    adv = state["advisories"][item["advisory_id"]]
-                    exposures.append({
-                        "package": f"{adv['ecosystem']} {item.get('package', '?')}",
-                        "version": item.get("version", "?"),
-                        "ecosystem": adv["ecosystem"]
-                    })
-                return 200, {{"day": state["day"], "summary": summary, "exposures": exposures}}, None
         day = body["day"]
         if action == "release":
             eco = parse_ecosystem(body.get("ecosystem"))
@@ -1293,7 +1276,10 @@ class Handler(BaseHTTPRequestHandler):
             data = compact(payload).encode()
         self.send_response(status)
         if payload is not None:
-            self.send_header("Content-Type", "application/json; charset=utf-8")
+            if data.startswith(b"<!DOCTYPE html>"):
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+            else:
+                self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         if data:
