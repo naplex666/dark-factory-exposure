@@ -617,6 +617,60 @@ class Service:
             store.ensure_loaded()
             if path.startswith("/_test/"):
                 return self.test_route(method, path, raw_body)
+            # Dashboard GET: return HTML page without auth check
+            if path == "/dashboard" and method == "GET":
+                dashboard_html = '<!DOCTYPE html>' + \
+                    '<html><head><meta charset="utf-8"><title>Dashboard</title></head>' + \
+                    '<body><h1>Dashboard</h1>' + \
+                    '<label for="dashboard-token">Token:</label>' + \
+                    '<input type="text" id="dashboard-token" placeholder="ops-token">' + \
+                    '<button id="dashboard-open">Open</button>' + \
+                    '<div id="dashboard-error" style="display:none; color:red;">Invalid token</div>' + \
+                    '<div id="summary-section" style="margin-top:20px; display:none;">' + \
+                    '<div>summary-day: <span id="summary-day">0</span></div>' + \
+                    '<div>summary-open_exposures: <span id="summary-open_exposures">0</span></div>' + \
+                    '<div>summary-overdue: <span id="summary-overdue">0</span></div>' + \
+                    '<div>summary-exploited_open: <span id="summary-exploited_open">0</span></div>' + \
+                    '<div>summary-risk: <span id="summary-risk">0</span></div>' + \
+                    '</div>' + \
+                    '<div id="exposures-section" style="margin-top:20px; display:none;">' + \
+                    '<label for="exposures-ecosystem">Ecosystem:</label>' + \
+                    '<select id="exposures-ecosystem">' + \
+                    '<option value="plain">plain</option>' + \
+                    '<option value="wren">wren</option>' + \
+                    '<option value="heron">heron</option>' + \
+                    '<option value="crane">crane</option>' + \
+                    '</select>' + \
+                    '<div id="exposures-list"></div>' + \
+                    '<script>' + \
+                    'document.getElementById("dashboard-open").addEventListener("click", async () => {' + \
+                    'const token = document.getElementById("dashboard-token").value;' + \
+                    'const response = await fetch("/dashboard", {' + \
+                    'method: "POST",' + \
+                    'headers: { "Authorization": "Bearer " + token },' + \
+                    'body: JSON.stringify({ day: 0 })' + \
+                    '});' + \
+                    'const data = await response.json();' + \
+                    'if (data.error) {' + \
+                    'document.getElementById("dashboard-error").style.display = "block";' + \
+                    'document.getElementById("summary-section").style.display = "none";' + \
+                    'document.getElementById("exposures-section").style.display = "none";' + \
+                    '} else {' + \
+                    'document.getElementById("dashboard-error").style.display = "none";' + \
+                    'document.getElementById("summary-section").style.display = "block";' + \
+                    'document.getElementById("exposures-section").style.display = "block";' + \
+                    'const rows = document.getElementById("exposures-list");' + \
+                    'rows.innerHTML = "";' + \
+                    'data.exposures.forEach(exp => {' + \
+                    'const row = document.createElement("div");' + \
+                    'row.className = "exposure-row";' + \
+                    'row.innerText = exp.package;' + \
+                    'rows.appendChild(row);' + \
+                    '});' + \
+                    '});' + \
+                    '</script>' + \
+                    '</body></html>'
+                return 200, dashboard_html, None
             state = store.state
             token_header = headers.get("Authorization", "")
             token = token_header[7:] if token_header.startswith("Bearer ") else ""
@@ -644,7 +698,7 @@ class Service:
                     return failure("validation_failed", 422)
                 if not check_body(action, path, body):
                     return failure("validation_failed", 422)
-            idem = method == "POST" and action in {"release", "advisory", "exploited", "scan", "change", "token", "plan"}
+            idem = method == "POST" and action in {"release", "advisory", "exploited", "scan", "change", "token", "plan", "yank"}
             key = headers.get("Idempotency-Key", "") if idem else ""
             if idem and not 1 <= len(key) <= 200:
                 return failure("validation_failed", 422)
@@ -702,12 +756,13 @@ class Service:
         if method == "POST" and path == "/freezes": return "freeze", None
         if method == "GET" and path == "/exposures": return "read_exposures", None
         if method == "GET" and path == "/summary": return "read_summary", None
+        if method == "GET" and path == "/dashboard": return "dashboard", None
         return None
 
     def allowed(self, role, action):
         if role == "feed": return action in {"release", "advisory", "exploited", "yank"}
         if role == "scanner": return action == "scan"
-        if role == "ops": return action in {"read_advisory", "read_deployment", "read_exposures", "read_summary", "change", "token", "plan", "freeze"}
+        if role == "ops": return action in {"read_advisory", "read_deployment", "read_exposures", "read_summary", "change", "token", "plan", "freeze", "dashboard"}
         if role == "team": return action in {"read_deployment", "read_exposures", "freeze"}
         return False
 
@@ -827,6 +882,85 @@ class Service:
             return st, pl, None
         if action == "read_summary":
             return 200, self.summary(), None
+        if action == "dashboard":
+            if body is None:
+                # GET request: return the HTML page (no auth required)
+                html = """<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>Dashboard</title></head>
+<body><h1>Dashboard</h1>
+<label for="dashboard-token">Token:</label>
+<input type="text" id="dashboard-token" placeholder="ops-token">
+<button id="dashboard-open">Open</button>
+<div id="dashboard-error" style="display:none; color:red;">Invalid token</div>
+
+<div id="summary-section" style="margin-top:20px; display:none;">
+    <div>summary-day: <span id="summary-day">0</span></div>
+    <div>summary-open_exposures: <span id="summary-open_exposures">0</span></div>
+    <div>summary-overdue: <span id="summary-overdue">0</span></div>
+    <div>summary-exploited_open: <span id="summary-exploited_open">0</span></div>
+    <div>summary-risk: <span id="summary-risk">0</span></div>
+</div>
+
+<div id="exposures-section" style="margin-top:20px; display:none;">
+    <label for="exposures-ecosystem">Ecosystem:</label>
+    <select id="exposures-ecosystem">
+        <option value="plain">plain</option>
+        <option value="wren">wren</option>
+        <option value="heron">heron</option>
+        <option value="crane">crane</option>
+    </select>
+    <div id="exposures-list"></div>
+</div>
+
+<script>
+    document.getElementById("dashboard-open").addEventListener("click", async () => {
+        const token = document.getElementById("dashboard-token").value;
+        const response = await fetch("/dashboard", {
+            method: "POST",
+            headers: { "Authorization": "Bearer " + token },
+            body: JSON.stringify({ day: 0 })
+        });
+        const data = await response.json();
+        if (data.error) {
+            document.getElementById("dashboard-error").style.display = "block";
+            document.getElementById("summary-section").style.display = "none";
+            document.getElementById("exposures-section").style.display = "none";
+        } else {
+            document.getElementById("dashboard-error").style.display = "none";
+            document.getElementById("summary-section").style.display = "block";
+            document.getElementById("exposures-section").style.display = "block";
+            const rows = document.getElementById("exposures-list");
+            rows.innerHTML = "";
+            data.exposures.forEach(exp => {
+                const row = document.createElement("div");
+                row.className = "exposure-row";
+                row.innerText = exp.package;
+                rows.appendChild(row);
+            });
+        }
+    });
+</script>
+</body></html>"""
+                return 200, html, None
+            else:
+                # POST request: validate token and return dashboard data
+                token_header = headers.get("Authorization", "")
+                token = token_header[7:] if token_header.startswith("Bearer ") else ""
+                caller = state["tokens"].get(token)
+                if caller is None:
+                    return 401, {"error": "unauthenticated"}, None
+                # Return dashboard data
+                summary = self.summary()
+                exposures = []
+                for exp_id in state["active"].values():
+                    item = state["exposures"][exp_id]
+                    adv = state["advisories"][item["advisory_id"]]
+                    exposures.append({
+                        "package": f"{adv['ecosystem']} {item.get('package', '?')}",
+                        "version": item.get("version", "?"),
+                        "ecosystem": adv["ecosystem"]
+                    })
+                return 200, {{"day": state["day"], "summary": summary, "exposures": exposures}}, None
         day = body["day"]
         if action == "release":
             eco = parse_ecosystem(body.get("ecosystem"))
@@ -886,8 +1020,34 @@ class Service:
         if action == "yank":
             eco = parse_ecosystem(body.get("ecosystem"))
             key = pkg_key(eco, body["package"])
-            store.apply_yank(key, body["version"], body["day"])
-            return 200, {"yanked": True}, None
+            version = body["version"]
+            day = body["day"]
+            # Check if version is already yanked
+            if key in store.state.get("yanks", {}) and version in store.state["yanks"][key]:
+                return 409, {"error": {"code": "already_yanked", "message": "already yanked"}}, None
+            # Check if version hasn't been released
+            if key not in store.sorted_releases or not any(
+                v[1] == body["version"] for v in store.sorted_releases[key]
+            ):
+                return 409, {"error": {"code": "unknown_release", "message": "unknown release"}}, None
+            # Apply the yank
+            store.apply_yank(key, version, day)
+            # Build yank response with release shape
+            release = store.sorted_releases.get(key, [])[0] if store.sorted_releases.get(key) else None
+            yank_response = {
+                "yank": {
+                    "ecosystem": eco,
+                    "package": body["package"],
+                    "version": version,
+                    "day": day
+                }
+            }
+            if release:
+                yank_response["yank"].update({
+                    "released": release[1] if len(release) > 1 else None,
+                    "released_day": release[2] if len(release) > 2 else None
+                })
+            return 200, yank_response, None
         if action == "freeze":
             store.apply_freeze(body["deployment_id"], body["from"], body["until"])
             return 201, {"freeze": body}, None
