@@ -1109,6 +1109,70 @@ class Service:
                                 "day": body["day"]}}, {
             "op": "token", "target": target, "token": new_token, "day": body["day"]}
 
+    def reqs_for(self, key, vt):
+        eco = pkg_eco(key)
+        for entry in self.store.state["releases"].get(key, []):
+            try:
+                if version_order(eco, entry["version"]) == vt:
+                    return entry.get("requires", [])
+            except (ValueError, TypeError):
+                continue
+        return []
+
+    def req_holds(self, eco, req_range, target_vt):
+        low, high = parse_ranges([req_range], eco)[0]
+        return (low is None or target_vt >= low) and (high is None or target_vt < high)
+
+    def rule3_ok(self, dep_id, upgrades):
+        """Rule 3: for this deployment, upgrades {key:(vt,vs)} are allowed together."""
+        store = self.store
+        dep = store.state["deployments"][dep_id]
+        running = dep["packages"]  # key -> version_str
+        final = {}
+        for key, ver in running.items():
+            if key in upgrades:
+                final[key] = upgrades[key][0]
+            else:
+                try:
+                    final[key] = store.dep_pkg_tuples[dep_id][key]
+                except Exception:
+                    try:
+                        final[key] = version_order(pkg_eco(key), ver)
+                    except (ValueError, TypeError):
+                        return False
+        upgraded_keys = set(upgrades.keys())
+        # requirements of upgraded packages must hold
+        for key in upgraded_keys:
+            vt, _vs = upgrades[key]
+            eco = pkg_eco(key)
+            for req in self.reqs_for(key, vt):
+                target_key = pkg_key(eco, req["package"])
+                if target_key not in final:
+                    return False
+                try:
+                    if not self.req_holds(eco, req["range"], final[target_key]):
+                        return False
+                except (ValueError, TypeError):
+                    return False
+        # requirements on upgraded packages must hold
+        for key in running.keys():
+            if key in upgraded_keys:
+                continue
+            eco = pkg_eco(key)
+            cur_vt = final[key]
+            for req in self.reqs_for(key, cur_vt):
+                target_key = pkg_key(eco, req["package"])
+                if target_key not in upgraded_keys:
+                    continue
+                if target_key not in final:
+                    return False
+                try:
+                    if not self.req_holds(eco, req["range"], final[target_key]):
+                        return False
+                except (ValueError, TypeError):
+                    return False
+        return True
+
     def via_for_deployment(self, dep_id):
         store = self.store
         dep = store.state["deployments"][dep_id]
@@ -1301,29 +1365,179 @@ class Service:
             late = day > item["fix_by"]
             exploited = advisory["exploited_day"] is not None and advisory["exploited_day"] <= day
             weight = dep["criticality"] * advisory["severity"] * (10 if exploited else 1) * (5 if late else 1)
-            candidates.append((-weight, dep_id, advisory_id, key, versions))
-        candidates.sort(key=lambda entry: (entry[0], entry[1], entry[2]))
+            candidates.append({"weight": weight, "dep_id": dep_id, "advisory_id": advisory_id,
+                               "key": key, "eco": eco, "pkg": item["package"], "versions": versions})
+        candidates.sort(key=lambda c: (-c["weight"], c["dep_id"], c["advisory_id"]))
+
         upgrades = []
+        dep_upgrades = {}  # dep_id -> {key:(vt,vs)}
+        upgraded = set()   # (dep_id,key)
         groups = set()
         plain_slots = 0
-        upgraded = set()
-        for _, dep_id, _advisory_id, key, versions in candidates:
-            if (dep_id, key) in upgraded:
-                continue
-            eco = pkg_eco(key)
-            pkg = pkg_name(key)
-            for vt, vs in versions:
-                cost = 1 if eco == "plain" else (0 if (eco, pkg, vt) in groups else 1)
-                if plain_slots + len(groups) + cost > slots:
+
+        def slot_cost(eco, pkg, vt):
+            if eco == "plain":
+                return 1
+            return 0 if (eco, pkg, vt) in groups else 1
+
+        def can_afford(extra_cost):
+            return plain_slots + len(groups) + extra_cost <= slots
+
+        def add_upgrade(dep_id, key, eco, pkg, vt, vs):
+            nonlocal plain_slots
+            upgrades.append({"deployment_id": dep_id, "ecosystem": eco,
+                             "package": pkg, "version": vs})
+            upgraded.add((dep_id, key))
+            dep_upgrades.setdefault(dep_id, {})[key] = (vt, vs)
+            if eco == "plain":
+                plain_slots += 1
+            else:
+                groups.add((eco, pkg, vt))
+
+        def possible_upgrades(dep_id, key):
+            # all released newer-than-current, not yanked, rday<=day
+            dep = deployments[dep_id]
+            current_tuple = store.dep_pkg_tuples[dep_id].get(key)
+            if current_tuple is None:
+                return []
+            yanked = store.yanked_orders.get(key, ())
+            releases = store.sorted_releases.get(key, [])
+            idx = bisect.bisect_right(releases, current_tuple, key=lambda entry: entry[0])
+            res = []
+            for vt, vs, rday in releases[idx:]:
+                if vt in yanked or rday > day:
                     continue
-                upgrades.append({"deployment_id": dep_id, "ecosystem": eco,
-                                 "package": pkg, "version": vs})
-                upgraded.add((dep_id, key))
+                res.append((vt, vs))
+            return res
+
+        def set_cost(dep_id, new_upgrades):
+            # incremental slot cost of adding new_upgrades dict {key:(vt,vs)} for dep_id
+            # (only keys not already in upgraded)
+            cost = 0
+            seen_groups = set()
+            for key, (vt, vs) in new_upgrades.items():
+                if (dep_id, key) in upgraded:
+                    continue
+                eco = pkg_eco(key)
+                pkg = pkg_name(key)
                 if eco == "plain":
-                    plain_slots += 1
+                    cost += 1
                 else:
-                    groups.add((eco, pkg, vt))
-                break
+                    g = (eco, pkg, vt)
+                    if g not in groups and g not in seen_groups:
+                        cost += 1
+                        seen_groups.add(g)
+            return cost
+
+        def try_add_single():
+            for cand in candidates:
+                dep_id = cand["dep_id"]; key = cand["key"]
+                if (dep_id, key) in upgraded:
+                    continue
+                eco = cand["eco"]; pkg = cand["pkg"]
+                for vt, vs in cand["versions"]:
+                    cost = slot_cost(eco, pkg, vt)
+                    if not can_afford(cost):
+                        continue
+                    new_dep_upg = dict(dep_upgrades.get(dep_id, {}))
+                    new_dep_upg[key] = (vt, vs)
+                    if not self.rule3_ok(dep_id, new_dep_upg):
+                        continue
+                    add_upgrade(dep_id, key, eco, pkg, vt, vs)
+                    return True
+            return False
+
+        def find_closing_set(cand):
+            dep_id = cand["dep_id"]
+            target_key = cand["key"]
+            if (dep_id, target_key) in upgraded:
+                return None
+            dep = deployments[dep_id]
+            pkg_keys = list(dep["packages"].keys())
+            options = {}
+            for key in pkg_keys:
+                if (dep_id, key) in upgraded:
+                    continue
+                if key == target_key:
+                    options[key] = list(cand["versions"])
+                else:
+                    options[key] = possible_upgrades(dep_id, key)
+            base_upg = dict(dep_upgrades.get(dep_id, {}))
+            other_keys = [k for k in pkg_keys if k != target_key and (dep_id, k) not in upgraded]
+            budget = slots - (plain_slots + len(groups))
+
+            def search(t_vt, t_vs, extra_limit):
+                partial = {target_key: (t_vt, t_vs)}
+                if set_cost(dep_id, partial) > budget:
+                    return None
+                return dfs_limited(dep_id, base_upg, partial, other_keys, options, 0, extra_limit, budget)
+
+            # fewest upgrades first (size = 1 + number of extra upgraded packages)
+            for extra in range(0, len(other_keys) + 1):
+                for t_vt, t_vs in options.get(target_key, []):
+                    res = search(t_vt, t_vs, extra)
+                    if res is not None:
+                        return res
+            return None
+
+        def dfs_limited(dep_id, base_upg, partial, other_keys, options, idx, extra_left, budget):
+            cost = set_cost(dep_id, partial)
+            if cost > budget:
+                return None
+            merged = dict(base_upg)
+            merged.update(partial)
+            if self.rule3_ok(dep_id, merged):
+                return dict(partial)
+            if idx >= len(other_keys):
+                return None
+            key = other_keys[idx]
+            # try keep
+            res = dfs_limited(dep_id, base_upg, partial, other_keys, options, idx + 1, extra_left, budget)
+            if res is not None:
+                return res
+            # try upgrade
+            if extra_left <= 0:
+                return None
+            for vt, vs in options.get(key, []):
+                partial2 = dict(partial)
+                partial2[key] = (vt, vs)
+                if set_cost(dep_id, partial2) > budget:
+                    continue
+                res = dfs_limited(dep_id, base_upg, partial2, other_keys, options, idx + 1, extra_left - 1, budget)
+                if res is not None:
+                    return res
+            return None
+
+        def try_add_set():
+            for cand in candidates:
+                dep_id = cand["dep_id"]; key = cand["key"]
+                if (dep_id, key) in upgraded:
+                    continue
+                # only consider if this exposure could be closed at all (has versions)
+                if not cand["versions"]:
+                    continue
+                result = find_closing_set(cand)
+                if result is None:
+                    continue
+                # add in deterministic order: by package name? or by key
+                # The spec doesn't specify order within the set; upgrades list just needs them.
+                # Add target and others. We'll add in sorted key order for determinism.
+                for k in sorted(result.keys()):
+                    if (dep_id, k) in upgraded:
+                        continue
+                    vt, vs = result[k]
+                    eco = pkg_eco(k)
+                    pkg = pkg_name(k)
+                    add_upgrade(dep_id, k, eco, pkg, vt, vs)
+                return True
+            return False
+
+        while True:
+            if try_add_single():
+                continue
+            if try_add_set():
+                continue
+            break
         return {"day": day, "slots": slots, "upgrades": upgrades}
 
 
