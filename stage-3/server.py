@@ -339,6 +339,7 @@ class Store:
         self.conn = None
         self.db_path = None
         self.state = None
+        self.baseline = None
         self.instance_key = None
         self.idem = {}
         self.mutation_seq = 0
@@ -360,12 +361,17 @@ class Store:
         c.execute("PRAGMA journal_mode=WAL")
         c.execute("PRAGMA synchronous=NORMAL")
         c.execute("CREATE TABLE IF NOT EXISTS main_state (singleton INTEGER PRIMARY KEY CHECK(singleton=1), value TEXT NOT NULL)")
+        c.execute("CREATE TABLE IF NOT EXISTS baseline_state (singleton INTEGER PRIMARY KEY CHECK(singleton=1), value TEXT NOT NULL)")
         c.execute("CREATE TABLE IF NOT EXISTS idempotency (caller TEXT NOT NULL, key TEXT NOT NULL, path TEXT NOT NULL, request TEXT NOT NULL, status INTEGER NOT NULL, response TEXT, PRIMARY KEY(caller,key))")
         c.execute("CREATE TABLE IF NOT EXISTS instance_key (singleton INTEGER PRIMARY KEY CHECK(singleton=1), value TEXT NOT NULL)")
         c.execute("CREATE TABLE IF NOT EXISTS events (seq INTEGER PRIMARY KEY AUTOINCREMENT, payload TEXT NOT NULL)")
-        c.execute("INSERT OR IGNORE INTO main_state VALUES (1,?)", (compact(fresh_state()),))
+        initial = compact(fresh_state())
+        c.execute("INSERT OR IGNORE INTO main_state VALUES (1,?)", (initial,))
+        c.execute("INSERT OR IGNORE INTO baseline_state VALUES (1,?)", (initial,))
         c.execute("INSERT OR IGNORE INTO instance_key VALUES (1,?)", (secrets.token_hex(32),))
         self.state = json.loads(c.execute("SELECT value FROM main_state WHERE singleton=1").fetchone()[0])
+        baseline_row = c.execute("SELECT value FROM baseline_state WHERE singleton=1").fetchone()
+        self.baseline = json.loads(baseline_row[0]) if baseline_row else json.loads(compact(fresh_state()))
         self.instance_key = c.execute("SELECT value FROM instance_key WHERE singleton=1").fetchone()[0]
         event_rows = c.execute("SELECT payload FROM events ORDER BY seq").fetchall()
         self.rebuild_indexes()
@@ -906,6 +912,7 @@ class Service:
                 try:
                     c.execute("BEGIN IMMEDIATE")
                     c.execute("UPDATE main_state SET value=? WHERE singleton=1", (compact(new_state),))
+                    c.execute("UPDATE baseline_state SET value=? WHERE singleton=1", (compact(new_state),))
                     c.execute("DELETE FROM events")
                     c.execute("DELETE FROM idempotency")
                     c.execute("COMMIT")
@@ -915,6 +922,7 @@ class Service:
                     store.conn = None
                     raise
                 store.state = new_state
+                store.baseline = json.loads(compact(new_state))
                 store.idem = {}
                 store.rebuild_indexes()
                 return 204, None
@@ -930,6 +938,7 @@ class Service:
             try:
                 c.execute("BEGIN IMMEDIATE")
                 c.execute("UPDATE main_state SET value=? WHERE singleton=1", (compact(new_state),))
+                c.execute("UPDATE baseline_state SET value=? WHERE singleton=1", (compact(new_state),))
                 c.execute("DELETE FROM events")
                 c.execute("DELETE FROM idempotency")
                 if idem_rows:
@@ -942,6 +951,7 @@ class Service:
                 store.conn = None
                 raise
             store.state = new_state
+            store.baseline = json.loads(compact(new_state))
             store.idem = new_idem
             store.instance_key = body["integrity_key"]
             store.rebuild_indexes()
@@ -988,14 +998,34 @@ class Service:
         store = self.store
         state = store.state
         if action == "read_deployment":
-            return 200, {"deployment": public_deployment(path_id, state["deployments"][path_id])}, None
+            if set(query) - {"as_of"} or any(len(values) != 1 for values in query.values()):
+                return 422, {"error":{"code":"validation_failed","message":"validation failed"}}, None
+            as_of = None
+            if "as_of" in query:
+                raw = query["as_of"][0]
+                if raw is None or not re.fullmatch(r"0|[1-9][0-9]*", raw):
+                    return 422, {"error":{"code":"validation_failed","message":"validation failed"}}, None
+                as_of = int(raw)
+                if as_of > state["day"]:
+                    return 422, {"error":{"code":"validation_failed","message":"validation failed"}}, None
+            return 200, {"deployment": self.public_deployment_at(path_id, as_of)}, None
         if action == "read_advisory":
             return 200, {"advisory": public_advisory(state["advisories"][path_id])}, None
         if action == "read_exposures":
             st, pl = self.list_exposures(query, role, caller)
             return st, pl, None
         if action == "read_summary":
-            return 200, self.summary(), None
+            if set(query) - {"as_of"} or any(len(values) != 1 for values in query.values()):
+                return 422, {"error":{"code":"validation_failed","message":"validation failed"}}, None
+            as_of = None
+            if "as_of" in query:
+                raw = query["as_of"][0]
+                if not re.fullmatch(r"0|[1-9][0-9]*", raw):
+                    return 422, {"error":{"code":"validation_failed","message":"validation failed"}}, None
+                as_of = int(raw)
+                if as_of > state["day"]:
+                    return 422, {"error":{"code":"validation_failed","message":"validation failed"}}, None
+            return 200, self.summary(as_of), None
         day = body["day"]
         if action == "release":
             eco = parse_ecosystem(body.get("ecosystem"))
@@ -1173,10 +1203,10 @@ class Service:
                     return False
         return True
 
-    def via_for_deployment(self, dep_id):
+    def via_for_deployment(self, dep_id, running=None):
         store = self.store
-        dep = store.state["deployments"][dep_id]
-        running = dep["packages"]  # key -> version_str
+        if running is None:
+            running = store.state["deployments"][dep_id]["packages"]
         # build requirement edges: key -> list of required keys that are running
         edges = {}
         required_by_other = set()
@@ -1224,10 +1254,54 @@ class Service:
                         stack.append(nxt)
         return {key: sorted(reaches.get(key, set())) for key in running.keys()}
 
+    def public_deployment_at(self, dep_id, as_of=None):
+        store = self.store
+        dep = store.state["deployments"][dep_id]
+        if as_of is None:
+            return public_deployment(dep_id, dep)
+        base_dep = (store.baseline.get("deployments") or {}).get(dep_id, dep)
+        criticality = base_dep["criticality"]
+        windows = list(base_dep["windows"])
+        for ch in store.state.get("changes", {}).get(dep_id, []):
+            if ch["day"] <= as_of:
+                if "criticality" in ch:
+                    criticality = ch["criticality"]
+                if "windows" in ch:
+                    windows = list(ch["windows"])
+        packages = {}
+        last_scan_day = None
+        for sc in store.state.get("scans", {}).get(dep_id, []):
+            if sc["day"] <= as_of:
+                packages = sc["packages"]
+                last_scan_day = sc["day"]
+        return {"deployment_id": dep_id, "team_id": dep["team_id"],
+                "criticality": criticality, "windows": windows,
+                "packages": [{"ecosystem": pkg_eco(p), "package": pkg_name(p),
+                               "version": packages[p]}
+                              for p in sorted(packages)],
+                "last_scan_day": last_scan_day}
+
+    def running_at(self, dep_id, as_of):
+        packages = {}
+        for sc in self.store.state.get("scans", {}).get(dep_id, []):
+            if sc["day"] <= as_of:
+                packages = sc["packages"]
+        return packages
+
+    def criticality_at(self, dep_id, as_of):
+        store = self.store
+        dep = store.state["deployments"][dep_id]
+        base_dep = (store.baseline.get("deployments") or {}).get(dep_id, dep)
+        criticality = base_dep["criticality"]
+        for ch in store.state.get("changes", {}).get(dep_id, []):
+            if ch["day"] <= as_of and "criticality" in ch:
+                criticality = ch["criticality"]
+        return criticality
+
     def list_exposures(self, query, role, caller):
         store = self.store
         state = store.state
-        allowed = {"deployment_id", "limit", "after", "ecosystem"}
+        allowed = {"deployment_id", "limit", "after", "ecosystem", "as_of"}
         if set(query) - allowed or any(len(values) != 1 for values in query.values()):
             return failure("validation_failed", 422)
         dep_filter = query.get("deployment_id", [None])[0]
@@ -1247,6 +1321,15 @@ class Service:
             if len(parts) != 2 or not all(is_id(part) for part in parts):
                 return failure("validation_failed", 422)
             after_dep, after_adv = parts
+        # as_of checked after limit and after
+        as_of = None
+        if "as_of" in query:
+            raw = query["as_of"][0]
+            if not re.fullmatch(r"0|[1-9][0-9]*", raw):
+                return failure("validation_failed", 422)
+            as_of = int(raw)
+            if as_of > state["day"]:
+                return failure("validation_failed", 422)
         if dep_filter is not None:
             if not is_id(dep_filter) or dep_filter not in state["deployments"]:
                 return failure("not_found", 404)
@@ -1261,66 +1344,133 @@ class Service:
         start_idx = bisect.bisect_left(dep_ids, after_dep) if after_dep is not None else 0
         rows = []
         has_more = False
-        cur_day = state["day"]
+        cur_day = state["day"] if as_of is None else as_of
         exposures = state["exposures"]
         advisories = state["advisories"]
-        for dep_id in dep_ids[start_idx:]:
-            active_dep = store.active_by_dep.get(dep_id)
-            if not active_dep:
-                continue
-            via_map = None
-            for advisory_id in sorted(active_dep):
-                if after_dep is not None:
-                    if dep_id == after_dep and advisory_id <= after_adv:
-                        continue
-                item = exposures[active_dep[advisory_id]]
-                advisory = advisories[advisory_id]
-                eco = item["ecosystem"] if "ecosystem" in item else advisory["ecosystem"]
-                if eco_filter is not None and eco != eco_filter:
+        if as_of is None:
+            for dep_id in dep_ids[start_idx:]:
+                active_dep = store.active_by_dep.get(dep_id)
+                if not active_dep:
                     continue
-                if len(rows) == limit:
-                    has_more = True
+                via_map = None
+                for advisory_id in sorted(active_dep):
+                    if after_dep is not None:
+                        if dep_id == after_dep and advisory_id <= after_adv:
+                            continue
+                    item = exposures[active_dep[advisory_id]]
+                    advisory = advisories[advisory_id]
+                    eco = item["ecosystem"] if "ecosystem" in item else advisory["ecosystem"]
+                    if eco_filter is not None and eco != eco_filter:
+                        continue
+                    if len(rows) == limit:
+                        has_more = True
+                        break
+                    if via_map is None:
+                        via_map = self.via_for_deployment(dep_id)
+                    key = pkg_key(eco, item["package"])
+                    rows.append({
+                        "deployment_id": dep_id, "advisory_id": advisory_id,
+                        "ecosystem": eco, "package": item["package"],
+                        "version": item["version"], "via": via_map.get(key, []),
+                        "opened_day": item["opened_day"], "fix_by": item["fix_by"],
+                        "exploited": advisory["exploited_day"] is not None,
+                        "overdue": cur_day > item["fix_by"]})
+                if has_more:
                     break
-                if via_map is None:
-                    via_map = self.via_for_deployment(dep_id)
-                key = pkg_key(eco, item["package"])
-                rows.append({
-                    "deployment_id": dep_id, "advisory_id": advisory_id,
-                    "ecosystem": eco, "package": item["package"],
-                    "version": item["version"], "via": via_map.get(key, []),
-                    "opened_day": item["opened_day"], "fix_by": item["fix_by"],
-                    "exploited": advisory["exploited_day"] is not None,
-                    "overdue": cur_day > item["fix_by"]})
-            if has_more:
-                break
+        else:
+            for dep_id in dep_ids[start_idx:]:
+                running = self.running_at(dep_id, as_of)
+                via_map = None
+                # exposures open at end of as_of for this dep
+                open_for_dep = []
+                for exp in exposures.values():
+                    if exp["deployment_id"] != dep_id:
+                        continue
+                    if exp["opened_day"] > as_of:
+                        continue
+                    if exp["closed_day"] is not None and exp["closed_day"] <= as_of:
+                        continue
+                    open_for_dep.append(exp)
+                open_for_dep.sort(key=lambda e: e["advisory_id"])
+                for item in open_for_dep:
+                    advisory_id = item["advisory_id"]
+                    if after_dep is not None:
+                        if dep_id == after_dep and advisory_id <= after_adv:
+                            continue
+                    advisory = advisories[advisory_id]
+                    eco = item["ecosystem"] if "ecosystem" in item else advisory["ecosystem"]
+                    if eco_filter is not None and eco != eco_filter:
+                        continue
+                    if len(rows) == limit:
+                        has_more = True
+                        break
+                    key = pkg_key(eco, item["package"])
+                    version = running.get(key)
+                    if version is None:
+                        # shouldn't happen, but be safe
+                        version = item["version"]
+                    if via_map is None:
+                        via_map = self.via_for_deployment(dep_id, running)
+                    rows.append({
+                        "deployment_id": dep_id, "advisory_id": advisory_id,
+                        "ecosystem": eco, "package": item["package"],
+                        "version": version, "via": via_map.get(key, []),
+                        "opened_day": item["opened_day"], "fix_by": item["fix_by"],
+                        "exploited": advisory["exploited_day"] is not None and advisory["exploited_day"] <= as_of,
+                        "overdue": as_of > item["fix_by"]})
+                if has_more:
+                    break
         return 200, {"exposures": rows, "has_more": has_more}
 
-    def summary(self):
+    def summary(self, as_of=None):
         store = self.store
-        if store._summary_cache is not None and store._summary_cache[0] == store.mutation_seq:
-            return store._summary_cache[1]
         state = store.state
-        cur_day = state["day"]
+        if as_of is None:
+            if store._summary_cache is not None and store._summary_cache[0] == store.mutation_seq:
+                return store._summary_cache[1]
+            cur_day = state["day"]
+            exposures = state["exposures"]
+            advisories = state["advisories"]
+            deployments = state["deployments"]
+            overdue = exploited = risk = open_count = 0
+            for exp_id in state["active"].values():
+                item = exposures[exp_id]
+                advisory = advisories[item["advisory_id"]]
+                dep = deployments[item["deployment_id"]]
+                late = cur_day > item["fix_by"]
+                is_exploited = advisory["exploited_day"] is not None
+                open_count += 1
+                if late:
+                    overdue += 1
+                if is_exploited:
+                    exploited += 1
+                risk += dep["criticality"] * advisory["severity"] * (10 if is_exploited else 1) * (5 if late else 1)
+            result = {"day": cur_day, "open_exposures": open_count,
+                      "overdue": overdue, "exploited_open": exploited, "risk": risk}
+            store._summary_cache = (store.mutation_seq, result)
+            return result
+        # historical
+        cur_day = as_of
         exposures = state["exposures"]
         advisories = state["advisories"]
-        deployments = state["deployments"]
         overdue = exploited = risk = open_count = 0
-        for exp_id in state["active"].values():
-            item = exposures[exp_id]
+        for item in exposures.values():
+            if item["opened_day"] > as_of:
+                continue
+            if item["closed_day"] is not None and item["closed_day"] <= as_of:
+                continue
             advisory = advisories[item["advisory_id"]]
-            dep = deployments[item["deployment_id"]]
+            criticality = self.criticality_at(item["deployment_id"], as_of)
             late = cur_day > item["fix_by"]
-            is_exploited = advisory["exploited_day"] is not None
+            is_exploited = advisory["exploited_day"] is not None and advisory["exploited_day"] <= as_of
             open_count += 1
             if late:
                 overdue += 1
             if is_exploited:
                 exploited += 1
-            risk += dep["criticality"] * advisory["severity"] * (10 if is_exploited else 1) * (5 if late else 1)
-        result = {"day": cur_day, "open_exposures": open_count,
-                  "overdue": overdue, "exploited_open": exploited, "risk": risk}
-        store._summary_cache = (store.mutation_seq, result)
-        return result
+            risk += criticality * advisory["severity"] * (10 if is_exploited else 1) * (5 if late else 1)
+        return {"day": cur_day, "open_exposures": open_count,
+                "overdue": overdue, "exploited_open": exploited, "risk": risk}
 
     def make_plan(self, day, slots):
         if slots == 0:
