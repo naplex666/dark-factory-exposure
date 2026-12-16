@@ -780,7 +780,7 @@ class Service:
                     return failure("validation_failed", 422)
                 if not check_body(action, path, body):
                     return failure("validation_failed", 422)
-            idem = method == "POST" and action in {"release", "advisory", "exploited", "scan", "change", "token", "plan", "yank"}
+            idem = method == "POST" and action in {"release", "advisory", "exploited", "scan", "change", "token", "plan", "yank", "freeze"}
             key = headers.get("Idempotency-Key", "") if idem else ""
             if idem and not 1 <= len(key) <= 200:
                 return failure("validation_failed", 422)
@@ -792,6 +792,12 @@ class Service:
                     if s_path != path or s_req != request_str:
                         return failure("idempotency_key_reuse", 409)
                     return s_status, (s_resp_str.encode() if s_resp_str is not None else None)
+            if action == "freeze":
+                dep_id = body["deployment_id"]
+                if dep_id not in state["deployments"]:
+                    return failure("not_found", 404)
+                if role == "team" and state["deployments"][dep_id]["team_id"] != caller[5:]:
+                    return failure("not_found", 404)
             event = None
             if body is not None and body.get("day", 0) < state["day"]:
                 status, payload = failure("stale_time", 409)
@@ -940,10 +946,17 @@ class Service:
             return False
         state = body["state"]
         required = set(fresh_state())
-        if set(state) != required or not isinstance(state["deployments"], dict) or not isinstance(state["advisories"], dict) or not is_day(state["day"]):
+        # Accept stage-1 exports (missing yanks/freezes; packages are plain).
+        stage1_required = required - {"yanks", "freezes"}
+        if not (set(state) == required or set(state) == stage1_required):
+            return False
+        if not isinstance(state["deployments"], dict) or not isinstance(state["advisories"], dict) or not is_day(state["day"]):
             return False
         if not isinstance(state["tokens"], dict) or not isinstance(state["exposures"], dict) or not isinstance(state["plans"], dict):
             return False
+        # Normalize stage-1 shaped state to stage-2 shape.
+        state.setdefault("yanks", {})
+        state.setdefault("freezes", {})
         for item in body["idempotency"]:
             if (not isinstance(item, list) or len(item) != 6 or not isinstance(item[0], str)
                     or not isinstance(item[1], str) or not isinstance(item[2], str)
@@ -1024,22 +1037,26 @@ class Service:
             key = pkg_key(eco, body["package"])
             version = body["version"]
             day = body["day"]
-            # Check if version is already yanked
-            if key in store.state.get("yanks", {}) and version in store.state["yanks"][key]:
-                return 409, {"error": {"code": "already_yanked", "message": "already yanked"}}, None
-            # Check if version hasn't been released
-            if key not in store.sorted_releases or not any(
-                v[1] == body["version"] for v in store.sorted_releases[key]
-            ):
+            target = version_order(eco, version)
+            # Resolve to the released version as it was released (same version, not same text).
+            released_version = None
+            for vt, vs, _rday in store.sorted_releases.get(key, []):
+                if vt == target:
+                    released_version = vs
+                    break
+            if released_version is None:
                 return 409, {"error": {"code": "unknown_release", "message": "unknown release"}}, None
+            # Check if version is already yanked (same version).
+            if target in store.yanked_orders.get(key, set()):
+                return 409, {"error": {"code": "already_yanked", "message": "already yanked"}}, None
             # Apply the yank
-            store.apply_yank(key, version, day)
+            store.apply_yank(key, released_version, day)
             # Build yank response per spec shape: {"yank":{ecosystem,package,version,day}}
             yank_response = {
                 "yank": {
                     "ecosystem": eco,
                     "package": body["package"],
-                    "version": version,
+                    "version": released_version,
                     "day": day
                 }
             }
