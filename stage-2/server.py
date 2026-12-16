@@ -1032,8 +1032,7 @@ class Service:
                 return 409, {"error": {"code": "unknown_release", "message": "unknown release"}}, None
             # Apply the yank
             store.apply_yank(key, version, day)
-            # Build yank response with release shape
-            release = store.sorted_releases.get(key, [])[0] if store.sorted_releases.get(key) else None
+            # Build yank response per spec shape: {"yank":{ecosystem,package,version,day}}
             yank_response = {
                 "yank": {
                     "ecosystem": eco,
@@ -1042,11 +1041,6 @@ class Service:
                     "day": day
                 }
             }
-            if release:
-                yank_response["yank"].update({
-                    "released": release[1] if len(release) > 1 else None,
-                    "released_day": release[2] if len(release) > 2 else None
-                })
             return 200, yank_response, None
         if action == "freeze":
             store.apply_freeze(body["deployment_id"], body["from"], body["until"])
