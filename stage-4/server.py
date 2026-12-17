@@ -227,7 +227,7 @@ def public_deployment(dep_id, dep):
 
 def public_advisory(advisory):
     names = ("advisory_id", "ecosystem", "package", "ranges", "severity", "likelihood",
-             "published_day", "exploited_day")
+             "published_day", "exploited_day", "amended_day", "withdrawn_day")
     return {name: advisory[name] for name in names}
 
 
@@ -281,10 +281,14 @@ def check_body(action, path, body):
                 if low_t is not None and high_t is not None and low_t >= high_t: return False
         except (ValueError, TypeError): return False
         return True
-    if action in ("exploited", "plan"):
-        expected = ("day",) if action == "exploited" else ("day", "slots")
-        return (exact(body, expected) and is_day(body["day"])
-                and (action != "plan" or is_int(body["slots"], 0, 1000)))
+    if action == "exploited":
+        if not exact(body, ("day",), ("since",)) or not is_day(body["day"]):
+            return False
+        if "since" in body and not is_day(body["since"]):
+            return False
+        return True
+    if action == "plan":
+        return exact(body, ("day", "slots")) and is_day(body["day"]) and is_int(body["slots"], 0, 1000)
     if action == "scan":
         if not exact(body, ("day", "packages")) or not is_day(body["day"]) or not isinstance(body["packages"], list) or len(body["packages"]) > 30: return False
         seen = set()
@@ -320,6 +324,33 @@ def check_body(action, path, body):
             windows = body["windows"]
             if not isinstance(windows, list) or not windows or any(not is_int(x, 0, 6) for x in windows) or len(set(windows)) != len(windows): return False
         return True
+    if action == "amendment":
+        if not exact(body, ("day",), ("ranges", "severity")) or not is_day(body["day"]):
+            return False
+        if "ranges" not in body and "severity" not in body:
+            return False
+        if "severity" in body and not is_int(body["severity"], 0, 100):
+            return False
+        if "ranges" in body:
+            ranges = body["ranges"]
+            if not isinstance(ranges, list) or not 1 <= len(ranges) <= 10:
+                return False
+            try:
+                # validate shape only; ecosystem-specific version validation happens in apply
+                for item in ranges:
+                    if not exact(item, ("introduced", "fixed")):
+                        return False
+                    low, high = item["introduced"], item["fixed"]
+                    # version format checked in apply where ecosystem is known
+                    if low is not None and (not isinstance(low, str)):
+                        return False
+                    if high is not None and (not isinstance(high, str)):
+                        return False
+            except Exception:
+                return False
+        return True
+    if action == "withdrawal":
+        return exact(body, ("day",)) and is_day(body["day"])
     if action == "token":
         if not exact(body, ("token", "day"), ("role", "feed", "scanner", "team_id")) or not isinstance(body["token"], str) or not body["token"] or not is_day(body["day"]): return False
         destinations = int("role" in body) + int("feed" in body) + int("scanner" in body) + int("team_id" in body)
@@ -433,6 +464,8 @@ class Store:
         for adv in state["advisories"].values():
             if "ecosystem" not in adv:
                 adv["ecosystem"] = "plain"
+            adv.setdefault("amended_day", None)
+            adv.setdefault("withdrawn_day", None)
         state.setdefault("yanks", {})
         state.setdefault("freezes", {})
         if not isinstance(state.get("journal"), list):
@@ -588,6 +621,9 @@ class Store:
         for key, version in dep["packages"].items():
             vt = tuples[key]
             for advisory_id in self.advisories_by_pkg.get(key, ()):
+                advisory = state["advisories"][advisory_id]
+                if advisory.get("withdrawn_day") is not None:
+                    continue
                 if in_ranges_tuples(vt, self.advisory_ranges[advisory_id]):
                     current[advisory_id] = version
         active_dep = self.active_by_dep[dep_id]
@@ -621,13 +657,61 @@ class Store:
         self.state["advisories"][advisory_id] = {
             "advisory_id": advisory_id, "ecosystem": eco, "package": body["package"],
             "ranges": body["ranges"], "severity": body["severity"], "likelihood": body["likelihood"],
-            "published_day": body["day"], "exploited_day": None}
+            "published_day": body["day"], "exploited_day": None,
+            "amended_day": None, "withdrawn_day": None}
         self.advisories_by_pkg.setdefault(key, []).append(advisory_id)
         self.advisory_ranges[advisory_id] = parse_ranges(body["ranges"], eco)
         self.refresh_for_advisory(advisory_id, body["day"])
 
-    def apply_exploited(self, advisory_id, day):
-        self.state["advisories"][advisory_id]["exploited_day"] = day
+    def apply_exploited(self, advisory_id, day, since=None):
+        advisory = self.state["advisories"][advisory_id]
+        advisory["exploited_day"] = since if since is not None else day
+
+    def reeval_advisory(self, advisory_id, day):
+        advisory = self.state["advisories"][advisory_id]
+        key = pkg_key(advisory["ecosystem"], advisory["package"])
+        adv_ranges = self.advisory_ranges.get(advisory_id, [])
+        withdrawn = advisory.get("withdrawn_day") is not None
+        for dep_id in self.pkg_deployments.get(key, ()):
+            vt = self.dep_pkg_tuples[dep_id].get(key)
+            covered = (not withdrawn) and vt is not None and in_ranges_tuples(vt, adv_ranges)
+            active_dep = self.active_by_dep.get(dep_id, {})
+            exp_id = active_dep.get(advisory_id)
+            if covered:
+                version = self.state["deployments"][dep_id]["packages"][key]
+                if exp_id is None:
+                    self.open_exposure(dep_id, advisory_id, version, day)
+                else:
+                    self.state["exposures"][exp_id]["version"] = version
+            else:
+                if exp_id is not None:
+                    self.state["exposures"][exp_id]["closed_day"] = day
+                    pair = dep_id + "/" + advisory_id
+                    if pair in self.state["active"]:
+                        del self.state["active"][pair]
+                    if advisory_id in active_dep:
+                        del active_dep[advisory_id]
+
+    def apply_amendment(self, advisory_id, day, ranges=None, severity=None):
+        advisory = self.state["advisories"][advisory_id]
+        eco = advisory["ecosystem"]
+        if ranges is not None:
+            advisory["ranges"] = ranges
+            self.advisory_ranges[advisory_id] = parse_ranges(ranges, eco)
+        if severity is not None:
+            advisory["severity"] = severity
+        advisory["amended_day"] = day
+        # severity change affects fix_by for open exposures of this advisory
+        if severity is not None:
+            for exp in self.state["exposures"].values():
+                if exp["advisory_id"] == advisory_id and exp["closed_day"] is None:
+                    exp["fix_by"] = exp["opened_day"] + due_offset(advisory["severity"])
+        self.reeval_advisory(advisory_id, day)
+
+    def apply_withdrawal(self, advisory_id, day):
+        advisory = self.state["advisories"][advisory_id]
+        advisory["withdrawn_day"] = day
+        self.reeval_advisory(advisory_id, day)
 
     def apply_scan(self, dep_id, day, packages):
         dep = self.state["deployments"][dep_id]
@@ -680,7 +764,7 @@ class Store:
             self.apply_advisory(ev["body"])
             day = ev["body"]["day"]
         elif op == "exploited":
-            self.apply_exploited(ev["advisory_id"], ev["day"])
+            self.apply_exploited(ev["advisory_id"], ev["day"], ev.get("since"))
             day = ev["day"]
         elif op == "scan":
             self.apply_scan(ev["deployment_id"], ev["day"], ev["packages"])
@@ -700,6 +784,12 @@ class Store:
             day = ev["day"]
         elif op == "freeze":
             self.apply_freeze(ev["deployment_id"], ev["from"], ev["until"])
+            day = ev["day"]
+        elif op == "amendment":
+            self.apply_amendment(ev["advisory_id"], ev["day"], ev.get("ranges"), ev.get("severity"))
+            day = ev["day"]
+        elif op == "withdrawal":
+            self.apply_withdrawal(ev["advisory_id"], ev["day"])
             day = ev["day"]
         else:
             raise ValueError(f"unknown event op: {op}")
@@ -893,7 +983,7 @@ class Service:
                     return failure("validation_failed", 422)
                 if not check_body(action, path, body):
                     return failure("validation_failed", 422)
-            idem = method == "POST" and action in {"release", "advisory", "exploited", "scan", "change", "token", "plan", "yank", "freeze"}
+            idem = method == "POST" and action in {"release", "advisory", "exploited", "scan", "change", "token", "plan", "yank", "freeze", "amendment", "withdrawal"}
             key = headers.get("Idempotency-Key", "") if idem else ""
             if idem and not 1 <= len(key) <= 200:
                 return failure("validation_failed", 422)
@@ -958,6 +1048,8 @@ class Service:
         if method == "POST" and path == "/releases": return "release", None
         if method == "POST" and path == "/advisories": return "advisory", None
         if method == "POST" and len(parts) == 4 and parts[1] == "advisories" and parts[3] == "exploited": return "exploited", parts[2]
+        if method == "POST" and len(parts) == 4 and parts[1] == "advisories" and parts[3] == "amendments": return "amendment", parts[2]
+        if method == "POST" and len(parts) == 4 and parts[1] == "advisories" and parts[3] == "withdrawal": return "withdrawal", parts[2]
         if method == "GET" and len(parts) == 3 and parts[1] == "advisories": return "read_advisory", parts[2]
         if method == "POST" and len(parts) == 4 and parts[1] == "deployments" and parts[3] == "scans": return "scan", parts[2]
         if method == "POST" and len(parts) == 4 and parts[1] == "deployments" and parts[3] == "changes": return "change", parts[2]
@@ -971,14 +1063,14 @@ class Service:
         return None
 
     def allowed(self, role, action):
-        if role == "feed": return action in {"release", "advisory", "exploited", "yank"}
+        if role == "feed": return action in {"release", "advisory", "exploited", "yank", "amendment", "withdrawal"}
         if role == "scanner": return action == "scan"
         if role == "ops": return action in {"read_advisory", "read_deployment", "read_exposures", "read_summary", "change", "token", "plan", "freeze"}
         if role == "team": return action in {"read_deployment", "read_exposures", "freeze"}
         return False
 
     def path_state_error(self, state, role, caller, action, path_id):
-        if action in {"exploited", "read_advisory"}:
+        if action in {"exploited", "read_advisory", "amendment", "withdrawal"}:
             if not is_id(path_id) or path_id not in state["advisories"]: return failure("not_found", 404)
         if action in {"scan", "change", "read_deployment"}:
             if not is_id(path_id) or path_id not in state["deployments"]: return failure("not_found", 404)
@@ -1159,12 +1251,64 @@ class Service:
                 "op": "advisory", "body": body}
         if action == "exploited":
             advisory = state["advisories"][path_id]
+            if advisory.get("withdrawn_day") is not None:
+                st, pl = failure("withdrawn", 409)
+                return st, pl, None
             if advisory["exploited_day"] is not None:
                 st, pl = failure("already_exploited", 409)
                 return st, pl, None
-            store.apply_exploited(path_id, day)
+            since = body.get("since")
+            if since is not None and since > day:
+                return 422, {"error":{"code":"validation_failed","message":"validation failed"}}, None
+            if since is not None and since < advisory["published_day"]:
+                st, pl = failure("before_publication", 409)
+                return st, pl, None
+            store.apply_exploited(path_id, day, since)
+            ev = {"op": "exploited", "advisory_id": path_id, "day": day}
+            if since is not None:
+                ev["since"] = since
+            return 200, {"advisory": public_advisory(advisory)}, ev
+        if action == "amendment":
+            advisory = state["advisories"][path_id]
+            if advisory.get("withdrawn_day") is not None:
+                st, pl = failure("withdrawn", 409)
+                return st, pl, None
+            ranges = body.get("ranges")
+            severity = body.get("severity")
+            if ranges is None and severity is None:
+                return 422, {"error":{"code":"validation_failed","message":"validation failed"}}, None
+            eco = advisory["ecosystem"]
+            if severity is not None and not is_int(severity, 0, 100):
+                return 422, {"error":{"code":"validation_failed","message":"validation failed"}}, None
+            if ranges is not None:
+                if not isinstance(ranges, list) or not 1 <= len(ranges) <= 10:
+                    return 422, {"error":{"code":"validation_failed","message":"validation failed"}}, None
+                try:
+                    for item in ranges:
+                        if not exact(item, ("introduced", "fixed")):
+                            raise ValueError("bad")
+                        low, high = item["introduced"], item["fixed"]
+                        low_t = version_order(eco, low) if low is not None else None
+                        high_t = version_order(eco, high) if high is not None else None
+                        if low_t is not None and high_t is not None and low_t >= high_t:
+                            raise ValueError("bad")
+                except (ValueError, TypeError):
+                    return 422, {"error":{"code":"validation_failed","message":"validation failed"}}, None
+            store.apply_amendment(path_id, day, ranges, severity)
+            ev = {"op": "amendment", "advisory_id": path_id, "day": day}
+            if ranges is not None:
+                ev["ranges"] = ranges
+            if severity is not None:
+                ev["severity"] = severity
+            return 200, {"advisory": public_advisory(advisory)}, ev
+        if action == "withdrawal":
+            advisory = state["advisories"][path_id]
+            if advisory.get("withdrawn_day") is not None:
+                st, pl = failure("withdrawn", 409)
+                return st, pl, None
+            store.apply_withdrawal(path_id, day)
             return 200, {"advisory": public_advisory(advisory)}, {
-                "op": "exploited", "advisory_id": path_id, "day": day}
+                "op": "withdrawal", "advisory_id": path_id, "day": day}
         if action == "scan":
             for item in body["packages"]:
                 eco = parse_ecosystem(item.get("ecosystem"))
@@ -1496,13 +1640,15 @@ class Service:
                     running = state["deployments"][dep_id]["packages"]
                     if key in running:
                         version = running[key]
+                fix_by = item["opened_day"] + due_offset(advisory["severity"])
                 rows.append({
                     "deployment_id": dep_id, "advisory_id": advisory_id,
                     "ecosystem": eco, "package": item["package"],
                     "version": version, "via": via_map.get(key, []),
-                    "opened_day": item["opened_day"], "fix_by": item["fix_by"],
+                    "opened_day": item["opened_day"], "fix_by": fix_by,
                     "exploited": advisory["exploited_day"] is not None,
-                    "overdue": cur_day > item["fix_by"]})
+                    "overdue": cur_day > fix_by,
+                    "accepted_until": None})
             if has_more:
                 break
         return 200, {"exposures": rows, "has_more": has_more}
@@ -1532,7 +1678,8 @@ class Service:
                 item = exposures[active_dep[advisory_id]]
                 advisory = advisories[item["advisory_id"]]
                 dep = deployments[item["deployment_id"]]
-                late = cur_day > item["fix_by"]
+                fix_by = item["opened_day"] + due_offset(advisory["severity"])
+                late = cur_day > fix_by
                 is_exploited = advisory["exploited_day"] is not None
                 open_count += 1
                 if late:
