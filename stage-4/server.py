@@ -27,7 +27,7 @@ def fresh_state():
             "feed": None, "scanner": None, "ops": None, "releases": {},
             "advisories": {}, "scans": {}, "changes": {}, "exposures": {},
             "active": {}, "plans": {}, "yanks": {}, "freezes": {}, "day": 0,
-            "journal": []}
+            "journal": [], "acceptances": []}
 
 
 def compact(value):
@@ -351,6 +351,16 @@ def check_body(action, path, body):
         return True
     if action == "withdrawal":
         return exact(body, ("day",)) and is_day(body["day"])
+    if action == "acceptance":
+        if not exact(body, ("deployment_id", "advisory_id", "until", "day")):
+            return False
+        if not is_id(body["deployment_id"]) or not is_id(body["advisory_id"]):
+            return False
+        if not is_day(body["day"]) or not is_day(body["until"]):
+            return False
+        if body["until"] < body["day"]:
+            return False
+        return True
     if action == "token":
         if not exact(body, ("token", "day"), ("role", "feed", "scanner", "team_id")) or not isinstance(body["token"], str) or not body["token"] or not is_day(body["day"]): return False
         destinations = int("role" in body) + int("feed" in body) + int("scanner" in body) + int("team_id" in body)
@@ -468,6 +478,7 @@ class Store:
             adv.setdefault("withdrawn_day", None)
         state.setdefault("yanks", {})
         state.setdefault("freezes", {})
+        state.setdefault("acceptances", [])
         if not isinstance(state.get("journal"), list):
             state["journal"] = []
         # normalize journal seq/day/op presence lightly (keep as-is otherwise)
@@ -530,6 +541,10 @@ class Store:
             if exp["closed_day"] is None:
                 self.active_by_dep.setdefault(exp["deployment_id"], {})[exp["advisory_id"]] = exp_id
 
+        self.acceptances_by_pair = {}
+        for acc in state.get("acceptances", []):
+            pair = (acc["deployment_id"], acc["advisory_id"])
+            self.acceptances_by_pair.setdefault(pair, []).append((acc["from"], acc["until"]))
         self.retired_set = set(state["retired"])
         self.owner_token = {owner: tok for tok, owner in state["tokens"].items()}
         self.mutation_seq += 1
@@ -577,7 +592,11 @@ class Store:
                     break
             journal = journal[:cutoff]
         for entry in sorted(journal, key=lambda e: (int(e.get("day", 0)), int(e.get("seq", 0)))):
-            if as_of is None or int(entry.get("day", 0)) <= int(as_of):
+            effective_day = int(entry.get("day", 0))
+            if entry.get("op") == "exploited" and entry.get("since") is not None:
+                # request day is acceptance day; since is the effective exploitation day
+                effective_day = int(entry["since"])
+            if as_of is None or effective_day <= int(as_of):
                 tmp.replay_event(entry, record_journal=False)
         self._asof_cache[key] = tmp
         return tmp
@@ -595,6 +614,11 @@ class Store:
     def apply_freeze(self, dep_id, from_day, until_day):
         self.state["freezes"].setdefault(dep_id, []).append([from_day, until_day])
         self.freeze_windows.setdefault(dep_id, []).append((from_day, until_day))
+
+    def apply_acceptance(self, acc):
+        self.state.setdefault("acceptances", []).append(acc)
+        pair = (acc["deployment_id"], acc["advisory_id"])
+        self.acceptances_by_pair.setdefault(pair, []).append((acc["from"], acc["until"]))
 
     def open_exposure(self, dep_id, advisory_id, version, day):
         state = self.state
@@ -800,6 +824,10 @@ class Store:
         elif op == "withdrawal":
             self.apply_withdrawal(ev["advisory_id"], ev["day"])
             day = ev["day"]
+        elif op == "acceptance":
+            self.apply_acceptance({"deployment_id": ev["deployment_id"], "advisory_id": ev["advisory_id"],
+                                   "from": ev["from"], "until": ev["until"]})
+            day = ev["day"]
         else:
             raise ValueError(f"unknown event op: {op}")
         self.state["day"] = max(self.state["day"], day)
@@ -992,7 +1020,7 @@ class Service:
                     return failure("validation_failed", 422)
                 if not check_body(action, path, body):
                     return failure("validation_failed", 422)
-            idem = method == "POST" and action in {"release", "advisory", "exploited", "scan", "change", "token", "plan", "yank", "freeze", "amendment", "withdrawal"}
+            idem = method == "POST" and action in {"release", "advisory", "exploited", "scan", "change", "token", "plan", "yank", "freeze", "amendment", "withdrawal", "acceptance"}
             key = headers.get("Idempotency-Key", "") if idem else ""
             if idem and not 1 <= len(key) <= 200:
                 return failure("validation_failed", 422)
@@ -1084,6 +1112,7 @@ class Service:
         if method == "POST" and path == "/plans": return "plan", None
         if method == "POST" and path == "/yanks": return "yank", None
         if method == "POST" and path == "/freezes": return "freeze", None
+        if method == "POST" and path == "/acceptances": return "acceptance", None
         if method == "GET" and path == "/exposures": return "read_exposures", None
         if method == "GET" and path == "/summary": return "read_summary", None
         return None
@@ -1091,8 +1120,8 @@ class Service:
     def allowed(self, role, action):
         if role == "feed": return action in {"release", "advisory", "exploited", "yank", "amendment", "withdrawal"}
         if role == "scanner": return action == "scan"
-        if role == "ops": return action in {"read_advisory", "read_deployment", "read_exposures", "read_summary", "change", "token", "plan", "freeze"}
-        if role == "team": return action in {"read_deployment", "read_exposures", "freeze"}
+        if role == "ops": return action in {"read_advisory", "read_deployment", "read_exposures", "read_summary", "change", "token", "plan", "freeze", "acceptance"}
+        if role == "team": return action in {"read_deployment", "read_exposures", "freeze", "acceptance"}
         return False
 
     def path_state_error(self, state, role, caller, action, path_id):
@@ -1207,6 +1236,7 @@ class Service:
         # Normalize older shaped state.
         state.setdefault("yanks", {})
         state.setdefault("freezes", {})
+        state.setdefault("acceptances", [])
         if not isinstance(state.get("journal"), list):
             state["journal"] = []
         for item in body["idempotency"]:
@@ -1345,6 +1375,46 @@ class Service:
             store.apply_withdrawal(path_id, day)
             return 200, {"advisory": public_advisory(advisory)}, {
                 "op": "withdrawal", "advisory_id": path_id, "day": day}
+        if action == "acceptance":
+            dep_id = body["deployment_id"]
+            advisory_id = body["advisory_id"]
+            if dep_id not in state["deployments"]:
+                st, pl = failure("not_found", 404)
+                return st, pl, None
+            if role == "team" and state["deployments"][dep_id]["team_id"] != caller[5:]:
+                st, pl = failure("not_found", 404)
+                return st, pl, None
+            active_dep = store.active_by_dep.get(dep_id, {})
+            if advisory_id not in active_dep:
+                st, pl = failure("not_exposed", 409)
+                return st, pl, None
+            acc = {"deployment_id": dep_id, "advisory_id": advisory_id,
+                   "from": body["day"], "until": body["until"]}
+            store.apply_acceptance(acc)
+            return 201, {"acceptance": acc}, {
+                "op": "acceptance", "deployment_id": dep_id,
+                "advisory_id": advisory_id, "from": body["day"],
+                "until": body["until"], "day": body["day"]}
+        if action == "acceptance":
+            dep_id = body["deployment_id"]
+            advisory_id = body["advisory_id"]
+            if dep_id not in state["deployments"]:
+                st, pl = failure("not_found", 404)
+                return st, pl, None
+            if role == "team" and state["deployments"][dep_id]["team_id"] != caller[5:]:
+                st, pl = failure("not_found", 404)
+                return st, pl, None
+            active_dep = store.active_by_dep.get(dep_id, {})
+            if advisory_id not in active_dep:
+                st, pl = failure("not_exposed", 409)
+                return st, pl, None
+            acc = {"deployment_id": dep_id, "advisory_id": advisory_id,
+                   "from": body["day"], "until": body["until"]}
+            store.apply_acceptance(acc)
+            return 201, {"acceptance": acc}, {
+                "op": "acceptance", "deployment_id": dep_id,
+                "advisory_id": advisory_id, "from": body["day"],
+                "until": body["until"], "day": body["day"]}
         if action == "scan":
             for item in body["packages"]:
                 eco = parse_ecosystem(item.get("ecosystem"))
@@ -1588,6 +1658,17 @@ class Service:
                 criticality = ch["criticality"]
         return criticality
 
+    def accepted_until(self, dep_id, advisory_id, day):
+        best = None
+        for frm, until in self.store.acceptances_by_pair.get((dep_id, advisory_id), ()):
+            if frm <= day <= until:
+                if best is None or until > best:
+                    best = until
+        return best
+
+    def is_accepted(self, dep_id, advisory_id, day):
+        return self.accepted_until(dep_id, advisory_id, day) is not None
+
     def list_exposures(self, query, role, caller, store=None):
         store = self.store if store is None else store
         state = store.state
@@ -1687,14 +1768,15 @@ class Service:
                     if key in running:
                         version = running[key]
                 fix_by = item["opened_day"] + due_offset(advisory["severity"])
+                acc_until = self.accepted_until(dep_id, advisory_id, cur_day)
                 rows.append({
                     "deployment_id": dep_id, "advisory_id": advisory_id,
                     "ecosystem": eco, "package": item["package"],
                     "version": version, "via": via_map.get(key, []),
                     "opened_day": item["opened_day"], "fix_by": fix_by,
                     "exploited": advisory["exploited_day"] is not None,
-                    "overdue": cur_day > fix_by,
-                    "accepted_until": None})
+                    "overdue": (cur_day > fix_by) and acc_until is None,
+                    "accepted_until": acc_until})
             if has_more:
                 break
         return 200, {"exposures": rows, "has_more": has_more}
@@ -1725,14 +1807,16 @@ class Service:
                 advisory = advisories[item["advisory_id"]]
                 dep = deployments[item["deployment_id"]]
                 fix_by = item["opened_day"] + due_offset(advisory["severity"])
-                late = cur_day > fix_by
+                accepted = self.is_accepted(item["deployment_id"], item["advisory_id"], cur_day)
+                late = (cur_day > fix_by) and not accepted
                 is_exploited = advisory["exploited_day"] is not None
                 open_count += 1
                 if late:
                     overdue += 1
                 if is_exploited:
                     exploited += 1
-                risk += dep["criticality"] * advisory["severity"] * (10 if is_exploited else 1) * (5 if late else 1)
+                if not accepted:
+                    risk += dep["criticality"] * advisory["severity"] * (10 if is_exploited else 1) * (5 if (cur_day > fix_by) else 1)
         return {"day": cur_day, "open_exposures": open_count,
                 "overdue": overdue, "exploited_open": exploited, "risk": risk}
 
@@ -1750,10 +1834,12 @@ class Service:
         for exp_id in state["active"].values():
             item = exposures[exp_id]
             dep_id = item["deployment_id"]
+            advisory_id = item["advisory_id"]
+            if self.is_accepted(dep_id, advisory_id, day):
+                continue
             dep = deployments[dep_id]
             if store.is_frozen(dep_id, day) or day_mod not in dep["windows"]:
                 continue
-            advisory_id = item["advisory_id"]
             advisory = advisories[advisory_id]
             eco = item["ecosystem"] if "ecosystem" in item else advisory["ecosystem"]
             key = pkg_key(eco, item["package"])
