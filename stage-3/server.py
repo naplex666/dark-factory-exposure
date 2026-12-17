@@ -407,6 +407,27 @@ class Store:
             if dep["packages"]:
                 dep["packages"] = {(pkg_key("plain", k) if "/" not in k else k): v
                                     for k, v in dep["packages"].items()}
+        # Normalize scans (stage-1 imports store bare package names).
+        for scans in state.get("scans", {}).values():
+            for sc in scans:
+                pkgs = sc.get("packages")
+                if pkgs and any("/" not in k for k in pkgs):
+                    sc["packages"] = {(pkg_key("plain", k) if "/" not in k else k): v
+                                      for k, v in pkgs.items()}
+        # Normalize baseline too (as_of reads use baseline deployments/scans).
+        baseline = getattr(self, "baseline", None)
+        if isinstance(baseline, dict):
+            for dep in baseline.get("deployments", {}).values():
+                pkgs = dep.get("packages")
+                if pkgs and any("/" not in k for k in pkgs):
+                    dep["packages"] = {(pkg_key("plain", k) if "/" not in k else k): v
+                                      for k, v in pkgs.items()}
+            for scans in baseline.get("scans", {}).values():
+                for sc in scans:
+                    pkgs = sc.get("packages")
+                    if pkgs and any("/" not in k for k in pkgs):
+                        sc["packages"] = {(pkg_key("plain", k) if "/" not in k else k): v
+                                          for k, v in pkgs.items()}
         for adv in state["advisories"].values():
             if "ecosystem" not in adv:
                 adv["ecosystem"] = "plain"
