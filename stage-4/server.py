@@ -547,9 +547,10 @@ class Store:
         journal.append(entry)
         return entry
 
-    def snapshot_at(self, as_of):
-        """Replay journal on top of baseline to compute state at end of as_of (or last moment if None)."""
-        key = as_of if as_of is not None else "__current__"
+    def snapshot_at(self, as_of, known=None):
+        """Replay journal on top of baseline to compute state at end of as_of (or last moment if None).
+        If known is given, only include requests accepted before the first accepted request whose day > known."""
+        key = (as_of if as_of is not None else "__current__", known)
         cached = self._asof_cache.get(key)
         if cached is not None:
             return cached
@@ -567,7 +568,15 @@ class Store:
         tmp._asof_cache = {}
         tmp.history_floor = self.history_floor
         tmp.rebuild_indexes()
-        for entry in sorted(self.state.get("journal", []), key=lambda e: (int(e.get("day", 0)), int(e.get("seq", 0)))):
+        journal = self.state.get("journal", [])
+        if known is not None:
+            cutoff = len(journal)
+            for i, entry in enumerate(journal):
+                if int(entry.get("day", 0)) > int(known):
+                    cutoff = i
+                    break
+            journal = journal[:cutoff]
+        for entry in sorted(journal, key=lambda e: (int(e.get("day", 0)), int(e.get("seq", 0)))):
             if as_of is None or int(entry.get("day", 0)) <= int(as_of):
                 tmp.replay_event(entry, record_journal=False)
         self._asof_cache[key] = tmp
@@ -1229,7 +1238,7 @@ class Service:
             st, pl = self.list_exposures(query, role, caller, store=store)
             return st, pl, None
         if action == "read_summary":
-            if set(query) - {"as_of"} or any(len(values) != 1 for values in query.values()):
+            if set(query) - {"as_of", "known"} or any(len(values) != 1 for values in query.values()):
                 return 422, {"error":{"code":"validation_failed","message":"validation failed"}}, None
             as_of = None
             if "as_of" in query:
@@ -1239,7 +1248,17 @@ class Service:
                 as_of = int(raw)
                 if as_of > state["day"] or as_of < store.history_floor:
                     return 422, {"error":{"code":"validation_failed","message":"validation failed"}}, None
-            view = store.snapshot_at(as_of)
+            known = None
+            if "known" in query:
+                if as_of is None:
+                    return 422, {"error":{"code":"validation_failed","message":"validation failed"}}, None
+                raw = query["known"][0]
+                if not re.fullmatch(r"0|[1-9][0-9]*", raw):
+                    return 422, {"error":{"code":"validation_failed","message":"validation failed"}}, None
+                known = int(raw)
+                if known < as_of or known > state["day"]:
+                    return 422, {"error":{"code":"validation_failed","message":"validation failed"}}, None
+            view = store.snapshot_at(as_of, known)
             return 200, self.view_service(view)._summary_view(as_of), None
         day = body["day"]
         if action == "release":
@@ -1572,7 +1591,7 @@ class Service:
     def list_exposures(self, query, role, caller, store=None):
         store = self.store if store is None else store
         state = store.state
-        allowed = {"deployment_id", "limit", "after", "ecosystem", "as_of"}
+        allowed = {"deployment_id", "limit", "after", "ecosystem", "as_of", "known"}
         if set(query) - allowed or any(len(values) != 1 for values in query.values()):
             return failure("validation_failed", 422)
         dep_filter = query.get("deployment_id", [None])[0]
@@ -1601,8 +1620,18 @@ class Service:
             as_of = int(raw)
             if as_of > state["day"] or as_of < store.history_floor:
                 return failure("validation_failed", 422)
-        # Compute from journal-derived snapshot (last moment at as_of).
-        view = store.snapshot_at(as_of)
+        known = None
+        if "known" in query:
+            if as_of is None:
+                return failure("validation_failed", 422)
+            raw = query["known"][0]
+            if not re.fullmatch(r"0|[1-9][0-9]*", raw):
+                return failure("validation_failed", 422)
+            known = int(raw)
+            if known < as_of or known > state["day"]:
+                return failure("validation_failed", 422)
+        # Compute from journal-derived snapshot (last moment at as_of, optionally truncated by known).
+        view = store.snapshot_at(as_of, known)
         return self.view_service(view)._list_exposures_view(query, role, caller, as_of, dep_filter, after_dep, after_adv, eco_filter, limit)
 
     def _list_exposures_view(self, query, role, caller, as_of, dep_filter, after_dep, after_adv, eco_filter, limit):
