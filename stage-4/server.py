@@ -567,7 +567,7 @@ class Store:
         tmp._asof_cache = {}
         tmp.history_floor = self.history_floor
         tmp.rebuild_indexes()
-        for entry in self.state.get("journal", []):
+        for entry in sorted(self.state.get("journal", []), key=lambda e: (int(e.get("day", 0)), int(e.get("seq", 0)))):
             if as_of is None or int(entry.get("day", 0)) <= int(as_of):
                 tmp.replay_event(entry, record_journal=False)
         self._asof_cache[key] = tmp
@@ -1001,9 +1001,18 @@ class Service:
                     return failure("not_found", 404)
                 if role == "team" and state["deployments"][dep_id]["team_id"] != caller[5:]:
                     return failure("not_found", 404)
+            old_state_day = state["day"]
             event = None
-            if body is not None and body.get("day", 0) < state["day"]:
-                status, payload = failure("stale_time", 409)
+            if body is not None:
+                bday = body.get("day", 0)
+                if action == "scan":
+                    stale = bday < state["day"] - 14
+                else:
+                    stale = bday < state["day"]
+                if stale:
+                    status, payload = failure("stale_time", 409)
+                else:
+                    status, payload, event = self.apply(action, path_id, body, query, role, caller)
             else:
                 status, payload, event = self.apply(action, path_id, body, query, role, caller)
             if status in (200, 201, 204) and event is not None:
@@ -1021,6 +1030,14 @@ class Service:
                 store.mutation_seq += 1
                 store._summary_cache = None
                 store._asof_cache = {}
+            # Late scan: replay in canonical (day,seq) order so live state is correct.
+            if event is not None and action == "scan" and body is not None and body.get("day", 0) < old_state_day:
+                saved_journal = list(store.state.get("journal", []))
+                store._asof_cache = {}
+                snap = store.snapshot_at(None)
+                store.state = snap.state
+                store.state["journal"] = saved_journal
+                store.rebuild_indexes()
             resp_str = compact(payload) if payload is not None else None
             if event is not None or idem:
                 c = store.conn
