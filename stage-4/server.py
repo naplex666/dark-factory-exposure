@@ -1550,21 +1550,48 @@ class Service:
             "op": "token", "target": target, "token": new_token, "day": body["day"]}
 
     def reqs_for(self, key, vt):
+        cache = getattr(self, "_reqs_cache", None)
+        if cache is None:
+            cache = {}
+            self._reqs_cache = cache
+        ck = (key, vt)
+        if ck in cache:
+            return cache[ck]
         eco = pkg_eco(key)
         for entry in self.store.state["releases"].get(key, []):
             try:
                 if version_order(eco, entry["version"]) == vt:
-                    return entry.get("requires", [])
+                    res = entry.get("requires", [])
+                    cache[ck] = res
+                    return res
             except (ValueError, TypeError):
                 continue
+        cache[ck] = []
         return []
 
     def req_holds(self, eco, req_range, target_vt):
-        low, high = parse_ranges([req_range], eco)[0]
+        cache = getattr(self, "_range_cache", None)
+        if cache is None:
+            cache = {}
+            self._range_cache = cache
+        rk = (eco, req_range)
+        bounds = cache.get(rk)
+        if bounds is None:
+            bounds = parse_ranges([req_range], eco)[0]
+            cache[rk] = bounds
+        low, high = bounds
         return (low is None or target_vt >= low) and (high is None or target_vt < high)
 
     def rule3_ok(self, dep_id, upgrades):
         """Rule 3: for this deployment, upgrades {key:(vt,vs)} are allowed together."""
+        cache = getattr(self, "_rule3_cache", None)
+        if cache is None:
+            cache = {}
+            self._rule3_cache = cache
+        ck = (dep_id, tuple(sorted((k, v[0]) for k, v in upgrades.items())))
+        cached = cache.get(ck)
+        if cached is not None:
+            return cached
         store = self.store
         dep = store.state["deployments"][dep_id]
         running = dep["packages"]  # key -> version_str
@@ -1579,6 +1606,7 @@ class Service:
                     try:
                         final[key] = version_order(pkg_eco(key), ver)
                     except (ValueError, TypeError):
+                        cache[ck] = False
                         return False
         upgraded_keys = set(upgrades.keys())
         # requirements of upgraded packages must hold
@@ -1588,11 +1616,14 @@ class Service:
             for req in self.reqs_for(key, vt):
                 target_key = pkg_key(eco, req["package"])
                 if target_key not in final:
+                    cache[ck] = False
                     return False
                 try:
                     if not self.req_holds(eco, req["range"], final[target_key]):
+                        cache[ck] = False
                         return False
                 except (ValueError, TypeError):
+                    cache[ck] = False
                     return False
         # requirements on upgraded packages must hold
         for key in running.keys():
@@ -1605,12 +1636,16 @@ class Service:
                 if target_key not in upgraded_keys:
                     continue
                 if target_key not in final:
+                    cache[ck] = False
                     return False
                 try:
                     if not self.req_holds(eco, req["range"], final[target_key]):
+                        cache[ck] = False
                         return False
                 except (ValueError, TypeError):
+                    cache[ck] = False
                     return False
+        cache[ck] = True
         return True
 
     def via_for_deployment(self, dep_id, running=None):
@@ -1944,11 +1979,18 @@ class Service:
             else:
                 groups.add((eco, pkg, vt))
 
+        possible_cache = {}
+
         def possible_upgrades(dep_id, key):
             # all released newer-than-current, not yanked, rday<=day
+            ck = (dep_id, key)
+            cached = possible_cache.get(ck)
+            if cached is not None:
+                return cached
             dep = deployments[dep_id]
             current_tuple = store.dep_pkg_tuples[dep_id].get(key)
             if current_tuple is None:
+                possible_cache[ck] = []
                 return []
             yanked = store.yanked_orders.get(key, ())
             releases = store.sorted_releases.get(key, [])
@@ -1958,6 +2000,7 @@ class Service:
                 if vt in yanked or rday > day:
                     continue
                 res.append((vt, vs))
+            possible_cache[ck] = res
             return res
 
         def set_cost(dep_id, new_upgrades):
@@ -2011,7 +2054,8 @@ class Service:
                 if key == target_key:
                     options[key] = list(cand["versions"])
                 else:
-                    options[key] = possible_upgrades(dep_id, key)
+                    opts = possible_upgrades(dep_id, key)
+                    options[key] = opts
             base_upg = dict(dep_upgrades.get(dep_id, {}))
             other_keys = [k for k in pkg_keys if k != target_key and (dep_id, k) not in upgraded]
             budget = slots - (plain_slots + len(groups))
@@ -2058,6 +2102,9 @@ class Service:
                     return res
             return None
 
+        closing_cache_result = {}
+        _MISSING = object()
+
         def try_add_set():
             for cand in candidates:
                 dep_id = cand["dep_id"]; key = cand["key"]
@@ -2066,7 +2113,27 @@ class Service:
                 # only consider if this exposure could be closed at all (has versions)
                 if not cand["versions"]:
                     continue
+                base_snapshot = tuple(sorted((k2, v2[0]) for k2, v2 in dep_upgrades.get(dep_id, {}).items()))
+                cache_key = (dep_id, key, base_snapshot)
+                cached = closing_cache_result.get(cache_key, _MISSING)
+                if cached is not _MISSING:
+                    # revalidate affordability (budget may have shrunk)
+                    if set_cost(dep_id, cached) > slots - (plain_slots + len(groups)):
+                        cached = _MISSING
+                    else:
+                        # still rule3-ok because base for this dep unchanged
+                        result = cached
+                        for k in sorted(result.keys()):
+                            if (dep_id, k) in upgraded:
+                                continue
+                            vt, vs = result[k]
+                            eco = pkg_eco(k)
+                            pkg = pkg_name(k)
+                            add_upgrade(dep_id, k, eco, pkg, vt, vs)
+                        return True
                 result = find_closing_set(cand)
+                if result is not None:
+                    closing_cache_result[cache_key] = result
                 if result is None:
                     continue
                 # add in deterministic order: by package name? or by key
