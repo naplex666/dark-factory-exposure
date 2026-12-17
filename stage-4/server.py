@@ -2102,9 +2102,6 @@ class Service:
                     return res
             return None
 
-        closing_cache_result = {}
-        _MISSING = object()
-
         def try_add_set():
             for cand in candidates:
                 dep_id = cand["dep_id"]; key = cand["key"]
@@ -2113,27 +2110,7 @@ class Service:
                 # only consider if this exposure could be closed at all (has versions)
                 if not cand["versions"]:
                     continue
-                base_snapshot = tuple(sorted((k2, v2[0]) for k2, v2 in dep_upgrades.get(dep_id, {}).items()))
-                cache_key = (dep_id, key, base_snapshot)
-                cached = closing_cache_result.get(cache_key, _MISSING)
-                if cached is not _MISSING:
-                    # revalidate affordability (budget may have shrunk)
-                    if set_cost(dep_id, cached) > slots - (plain_slots + len(groups)):
-                        cached = _MISSING
-                    else:
-                        # still rule3-ok because base for this dep unchanged
-                        result = cached
-                        for k in sorted(result.keys()):
-                            if (dep_id, k) in upgraded:
-                                continue
-                            vt, vs = result[k]
-                            eco = pkg_eco(k)
-                            pkg = pkg_name(k)
-                            add_upgrade(dep_id, k, eco, pkg, vt, vs)
-                        return True
                 result = find_closing_set(cand)
-                if result is not None:
-                    closing_cache_result[cache_key] = result
                 if result is None:
                     continue
                 # add in deterministic order: by package name? or by key
