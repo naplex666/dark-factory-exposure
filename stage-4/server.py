@@ -22,12 +22,51 @@ ECOSYSTEMS = ("plain", "wren", "heron", "crane")
 LONGEST_VERSION = 64
 
 
+def max_recorded_day(state):
+    m = int(state.get("day", 0) or 0)
+    for scans in state.get("scans", {}).values():
+        if isinstance(scans, list):
+            for scan in scans:
+                if isinstance(scan, dict) and "day" in scan:
+                    m = max(m, int(scan["day"]))
+    for changes in state.get("changes", {}).values():
+        if isinstance(changes, list):
+            for ch in changes:
+                if isinstance(ch, dict) and "day" in ch:
+                    m = max(m, int(ch["day"]))
+    for plan in state.get("plans", {}).values():
+        if isinstance(plan, dict) and "day" in plan:
+            m = max(m, int(plan["day"]))
+    for adv in state.get("advisories", {}).values():
+        if isinstance(adv, dict):
+            for k in ("published_day", "amended_day", "withdrawn_day", "exploited_day"):
+                v = adv.get(k)
+                if isinstance(v, int):
+                    m = max(m, v)
+    for rels in state.get("releases", {}).values():
+        if isinstance(rels, list):
+            for rel in rels:
+                if isinstance(rel, dict) and "day" in rel:
+                    m = max(m, int(rel["day"]))
+    for spans in state.get("freezes", {}).values():
+        if isinstance(spans, list):
+            for span in spans:
+                if isinstance(span, (list, tuple)) and len(span) == 2:
+                    m = max(m, int(span[0]), int(span[1]))
+    for acc in state.get("acceptances", []):
+        if isinstance(acc, dict):
+            for k in ("from", "until"):
+                v = acc.get(k)
+                if isinstance(v, int):
+                    m = max(m, v)
+    return m
+
 def fresh_state():
     return {"teams": {}, "deployments": {}, "tokens": {}, "retired": [],
             "feed": None, "scanner": None, "ops": None, "releases": {},
             "advisories": {}, "scans": {}, "changes": {}, "exposures": {},
             "active": {}, "plans": {}, "yanks": {}, "freezes": {}, "day": 0,
-            "journal": [], "acceptances": []}
+            "journal": [], "acceptances": [], "history_floor": 0}
 
 
 def compact(value):
@@ -1043,7 +1082,7 @@ class Service:
             if body is not None:
                 bday = body.get("day", 0)
                 if action == "scan":
-                    stale = bday < state["day"] - 14
+                    stale = bday < state["day"] - 14 or bday < store.history_floor
                 else:
                     stale = bday < state["day"]
                 if stale:
@@ -1173,9 +1212,18 @@ class Service:
                 store.idem = {}
                 store.rebuild_indexes()
                 return 204, None
+            # Stage-3 (or older) export has no journal; stage-4 export carries one.
+            # Detect before validate_import, which normalizes missing journal to [].
+            raw_journal = (body.get("state") or {}).get("journal")
+            is_legacy_import = not isinstance(raw_journal, list)
             if not self.validate_import(body):
                 return failure("validation_failed", 422)
             new_state = body["state"]
+            if is_legacy_import:
+                floor = max_recorded_day(new_state)
+            else:
+                floor = int(new_state.get("history_floor", 0) or 0)
+            new_state["history_floor"] = int(floor)
             new_idem = {}
             idem_rows = []
             for row in body["idempotency"]:
@@ -1186,7 +1234,7 @@ class Service:
                 c.execute("BEGIN IMMEDIATE")
                 c.execute("UPDATE main_state SET value=? WHERE singleton=1", (compact(new_state),))
                 c.execute("UPDATE baseline_state SET value=? WHERE singleton=1", (compact(new_state),))
-                c.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('history_floor',?)", (str(int(new_state.get("day", 0))),))
+                c.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('history_floor',?)", (str(int(floor)),))
                 c.execute("DELETE FROM events")
                 c.execute("DELETE FROM idempotency")
                 if idem_rows:
@@ -1200,7 +1248,7 @@ class Service:
                 raise
             store.state = new_state
             store.baseline = json.loads(compact(new_state))
-            store.history_floor = int(new_state.get("day", 0))
+            store.history_floor = int(floor)
             store.idem = new_idem
             store.instance_key = body["integrity_key"]
             store.rebuild_indexes()
@@ -1225,8 +1273,8 @@ class Service:
             return False
         state = body["state"]
         required = set(fresh_state())
-        # Accept stage-1/2/3 exports (missing yanks/freezes and/or journal).
-        allowed_missing = {"yanks", "freezes", "journal"}
+        # Accept stage-1/2/3 exports (missing yanks/freezes/journal/acceptances/history_floor).
+        allowed_missing = {"yanks", "freezes", "journal", "acceptances", "history_floor"}
         if not (required - allowed_missing <= set(state) <= required):
             return False
         if not isinstance(state["deployments"], dict) or not isinstance(state["advisories"], dict) or not is_day(state["day"]):
@@ -1239,6 +1287,8 @@ class Service:
         state.setdefault("acceptances", [])
         if not isinstance(state.get("journal"), list):
             state["journal"] = []
+        if not is_int(state.get("history_floor"), 0, 10**9):
+            state["history_floor"] = 0
         for item in body["idempotency"]:
             if (not isinstance(item, list) or len(item) != 6 or not isinstance(item[0], str)
                     or not isinstance(item[1], str) or not isinstance(item[2], str)
@@ -1286,7 +1336,7 @@ class Service:
                 if not re.fullmatch(r"0|[1-9][0-9]*", raw):
                     return 422, {"error":{"code":"validation_failed","message":"validation failed"}}, None
                 known = int(raw)
-                if known < as_of or known > state["day"]:
+                if known < as_of or known > state["day"] or known < store.history_floor:
                     return 422, {"error":{"code":"validation_failed","message":"validation failed"}}, None
             view = store.snapshot_at(as_of, known)
             return 200, self.view_service(view)._summary_view(as_of), None
@@ -1709,7 +1759,7 @@ class Service:
             if not re.fullmatch(r"0|[1-9][0-9]*", raw):
                 return failure("validation_failed", 422)
             known = int(raw)
-            if known < as_of or known > state["day"]:
+            if known < as_of or known > state["day"] or known < store.history_floor:
                 return failure("validation_failed", 422)
         # Compute from journal-derived snapshot (last moment at as_of, optionally truncated by known).
         view = store.snapshot_at(as_of, known)
