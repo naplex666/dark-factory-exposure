@@ -1,0 +1,15 @@
+{
+  "workspace": "/home/pojok/code/dark-factory",
+  "sessions": 4,
+  "models": {
+    "gpt-6-luna": {
+      "input": 2064509,
+      "cache_write": 0,
+      "cache_read": 73118338,
+      "output": 396174,
+      "first": "2026-12-15T15:01:31.819Z",
+      "last": "2026-12-16T17:54:12.664Z",
+      "sessions": 4
+    }
+  }
+}
